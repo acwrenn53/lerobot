@@ -612,9 +612,15 @@ def _apply_groot_action_decode_transform(
     postprocessor: PolicyProcessorPipeline,
     action_decode_transform: str | None,
 ) -> None:
+    use_libero_transform = action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO
+
     for step in postprocessor.steps:
-        if isinstance(step, (GrootN17ActionDecodeStep, GrootActionUnpackUnnormalizeStep)):
+        if isinstance(step, GrootN17ActionDecodeStep):
             step.action_decode_transform = action_decode_transform
+        elif isinstance(step, GrootActionUnpackUnnormalizeStep):
+            step.libero_gripper_action = use_libero_transform
+            if use_libero_transform:
+                step.libero_gripper_binarize = True
 
 
 def _resolve_feature_names_from_dataset_meta(dataset_meta: Any | None, feature_key: str) -> list[str] | None:
@@ -1297,7 +1303,9 @@ def make_groot_pre_post_processors(
         action_decode_step: ProcessorStep = GrootActionUnpackUnnormalizeStep(
             env_action_dim=env_action_dim,
             stats=padded_stats,
-            action_decode_transform=config.action_decode_transform,
+            normalize_min_max=True,
+            clip_normalized_action=True,
+            libero_gripper_action=config.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
         )
     else:
         action_decode_step = GrootN17ActionDecodeStep(
@@ -2421,8 +2429,12 @@ class GrootN17ActionDecodeStep(ProcessorStep):
 @ProcessorStepRegistry.register(name="groot_action_unpack_unnormalize_v2")
 class GrootActionUnpackUnnormalizeStep(ProcessorStep):
     env_action_dim: int = 0
+    # Apply inverse of min-max normalization if it was used in preprocessor
+    normalize_min_max: bool = True
     stats: dict[str, dict[str, Any]] | None = None
-    action_decode_transform: str | None = None
+    clip_normalized_action: bool = False
+    libero_gripper_action: bool = False
+    libero_gripper_binarize: bool = True
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         # Expect model outputs to be in TransitionKey.ACTION as (B, T, D_model)
@@ -2439,8 +2451,9 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
         # Inverse min-max normalization mirroring _min_max_norm:
         # forward: y = 2 * (x - min) / denom - 1, with y=0 when denom==0
         # inverse: x = (y+1)/2 * denom + min, and when denom==0 -> x = min
-        if self.stats is not None:
-            action = action.clamp(-1.0, 1.0)
+        if self.normalize_min_max and self.stats is not None:
+            if self.clip_normalized_action:
+                action = action.clamp(-1.0, 1.0)
             stats_k = self.stats.get(ACTION, {})
             d = action.shape[-1]
             min_v = torch.as_tensor(
@@ -2461,9 +2474,12 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
             inv = (action + 1.0) * 0.5 * safe_denom + min_v
             action = torch.where(mask, inv, min_v)
 
-        if self.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO and action.shape[-1] >= 7:
+        if self.libero_gripper_action and action.shape[-1] >= 7:
             gripper = action[..., -1]
-            gripper = -torch.sign(2.0 * gripper - 1.0)
+            if self.libero_gripper_binarize:
+                gripper = -torch.sign(2.0 * gripper - 1.0)
+            else:
+                gripper = -(2.0 * gripper - 1.0)
             action = action.clone()
             action[..., -1] = gripper
 
@@ -2481,7 +2497,10 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
         """
         return {
             "env_action_dim": self.env_action_dim,
-            "action_decode_transform": self.action_decode_transform,
+            "normalize_min_max": self.normalize_min_max,
+            "clip_normalized_action": self.clip_normalized_action,
+            "libero_gripper_action": self.libero_gripper_action,
+            "libero_gripper_binarize": self.libero_gripper_binarize,
         }
 
     def state_dict(self) -> dict[str, torch.Tensor]:

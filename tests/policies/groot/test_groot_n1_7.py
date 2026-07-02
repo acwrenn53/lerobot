@@ -1254,6 +1254,7 @@ def test_groot_n1_7_pack_inputs_orders_video_by_checkpoint_modality_keys():
 def test_groot_n1_7_postprocessor_clips_normalized_action_before_unnormalizing():
     step = GrootActionUnpackUnnormalizeStep(
         env_action_dim=3,
+        clip_normalized_action=True,
         stats={
             ACTION: {
                 "min": [0.0, 0.0, 0.0],
@@ -1479,7 +1480,8 @@ def test_groot_n1_7_fallback_processors_wire_libero_transform_to_postprocessor()
     action_decode_step = next(
         step for step in postprocessor.steps if isinstance(step, GrootActionUnpackUnnormalizeStep)
     )
-    assert action_decode_step.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO
+    assert action_decode_step.libero_gripper_action is True
+    assert action_decode_step.libero_gripper_binarize is True
 
 
 def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_transform(tmp_path):
@@ -1517,7 +1519,7 @@ def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_tr
         for step in saved_postprocessor["steps"]
         if step["registry_name"] == "groot_action_unpack_unnormalize_v2"
     )
-    assert saved_decode_config["action_decode_transform"] is None
+    assert saved_decode_config["libero_gripper_action"] is False
 
     enabled_config = GrootConfig(
         input_features=input_features,
@@ -1532,7 +1534,8 @@ def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_tr
         step for step in loaded_postprocessor.steps if isinstance(step, GrootActionUnpackUnnormalizeStep)
     )
 
-    assert action_decode_step.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO
+    assert action_decode_step.libero_gripper_action is True
+    assert action_decode_step.libero_gripper_binarize is True
     output = action_decode_step({TransitionKey.ACTION: torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]])})
     torch.testing.assert_close(output[TransitionKey.ACTION][0, -1], torch.tensor(1.0))
 
@@ -1540,13 +1543,14 @@ def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_tr
 def test_groot_n1_7_postprocessor_converts_libero_gripper_convention():
     step = GrootActionUnpackUnnormalizeStep(
         env_action_dim=7,
+        normalize_min_max=True,
         stats={
             ACTION: {
                 "min": [0.0] * 7,
                 "max": [1.0] * 7,
             }
         },
-        action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
+        libero_gripper_action=True,
     )
     transition = {
         TransitionKey.ACTION: torch.tensor(
@@ -1562,16 +1566,38 @@ def test_groot_n1_7_postprocessor_converts_libero_gripper_convention():
     torch.testing.assert_close(output[TransitionKey.ACTION][:, -1], torch.tensor([1.0, -1.0]))
 
 
+def test_groot_n1_7_postprocessor_preserves_continuous_libero_gripper_conversion():
+    step = GrootActionUnpackUnnormalizeStep(
+        env_action_dim=7,
+        normalize_min_max=True,
+        stats={
+            ACTION: {
+                "min": [0.0] * 7,
+                "max": [1.0] * 7,
+            }
+        },
+        libero_gripper_action=True,
+        libero_gripper_binarize=False,
+    )
+
+    output = step({TransitionKey.ACTION: torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5]])})
+
+    assert step.get_config()["libero_gripper_binarize"] is False
+    torch.testing.assert_close(output[TransitionKey.ACTION][0, -1], torch.tensor(0.5))
+
+
 def test_groot_n1_7_postprocessor_decodes_selected_action_and_gripper_thresholds():
     step = GrootActionUnpackUnnormalizeStep(
         env_action_dim=7,
+        normalize_min_max=True,
+        clip_normalized_action=True,
         stats={
             ACTION: {
                 "min": [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 0.0],
                 "max": [2.0, 14.0, 26.0, 38.0, 50.0, 62.0, 1.0],
             }
         },
-        action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
+        libero_gripper_action=True,
     )
     selected_actions = torch.tensor(
         [
@@ -1591,13 +1617,15 @@ def test_groot_n1_7_postprocessor_decodes_selected_action_and_gripper_thresholds
 def test_groot_n1_7_postprocessor_decodes_action_chunks_without_dropping_timesteps():
     step = GrootActionUnpackUnnormalizeStep(
         env_action_dim=7,
+        normalize_min_max=True,
+        clip_normalized_action=True,
         stats={
             ACTION: {
                 "min": [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 0.0],
                 "max": [2.0, 14.0, 26.0, 38.0, 50.0, 62.0, 1.0],
             }
         },
-        action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
+        libero_gripper_action=True,
     )
     action_chunk = torch.tensor(
         [
