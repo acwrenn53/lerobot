@@ -346,6 +346,12 @@ class GrootConfig(PreTrainedConfig):
     # The native N1.7 fine-tuning recipe keeps model parameters in FP32 and computes under BF16 autocast.
     model_params_fp32: bool = True
 
+    # Controls GR00T N1.7 processor-level train-time random crop. If left unset,
+    # lerobot-train ties it to dataset.image_transforms.enable so one top-level
+    # image augmentation setting controls both LeRobot-native and GR00T-specific
+    # stochastic image transforms.
+    n1_7_train_time_random_crop: bool | None = None
+
     # TODO(Steven): Remove these deprecated fields in a future release.
     # Deprecated Isaac-GR00T runner / GR00T N1.5 fields, plus the (never-wired) LoRA fields — all
     # unused by the LeRobot N1.7 implementation except the `tokenizer_assets_repo` N1.5 tripwire and

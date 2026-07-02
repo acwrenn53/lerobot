@@ -370,6 +370,18 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         logging.info("Creating env")
         eval_env = make_env(cfg.env, n_envs=cfg.eval.batch_size, use_async_envs=cfg.eval.use_async_envs)
 
+    if (
+        not cfg.is_reward_model_training
+        and getattr(cfg.policy, "type", None) == "groot"
+        and getattr(cfg.policy, "n1_7_train_time_random_crop", None) is None
+    ):
+        cfg.policy.n1_7_train_time_random_crop = bool(cfg.dataset.image_transforms.enable)
+        if is_main_process:
+            logging.info(
+                "GR00T N1.7 train-time random crop defaulted to dataset.image_transforms.enable=%s",
+                cfg.policy.n1_7_train_time_random_crop,
+            )
+
     if cfg.is_reward_model_training:
         if is_main_process:
             logging.info("Creating reward model")
