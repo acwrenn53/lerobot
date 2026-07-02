@@ -120,6 +120,7 @@ def test_n1_7_backbone_accepts_transformers_5_layout_and_forwards_mm_token_type_
 
     class FakeQwen3VLForConditionalGeneration(nn.Module):
         config = SimpleNamespace(image_token_id=42, video_token_id=43)
+        loading_kwargs = None
 
         def __init__(self):
             super().__init__()
@@ -128,6 +129,7 @@ def test_n1_7_backbone_accepts_transformers_5_layout_and_forwards_mm_token_type_
 
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
+            cls.loading_kwargs = kwargs
             return cls()
 
         @classmethod
@@ -158,9 +160,9 @@ def test_n1_7_backbone_accepts_transformers_5_layout_and_forwards_mm_token_type_
     backbone = groot_n1_7.Qwen3Backbone(
         model_name="nvidia/Cosmos-Reason2-2B",
         select_layer=1,
-        use_flash_attention=False,
     )
 
+    assert FakeQwen3VLForConditionalGeneration.loading_kwargs["attn_implementation"] == "sdpa"
     assert len(backbone.language_model.layers) == 1
     output = backbone.forward(
         BatchFeature(
@@ -212,7 +214,6 @@ def test_n1_7_backbone_preserves_missing_qwen_optional_dependency_error(monkeypa
         groot_n1_7.Qwen3Backbone(
             model_name="nvidia/Cosmos-Reason2-2B",
             select_layer=0,
-            use_flash_attention=False,
         )
 
 
@@ -361,9 +362,23 @@ def test_groot_defaults_use_n1_7():
     assert config.chunk_size == 40
     assert config.n_action_steps == 40
     assert len(config.action_delta_indices) == 40
-    assert config.use_flash_attention is True
-    assert config.use_relative_actions is True
+    assert not hasattr(config, "use_flash_attention")
+    assert config.tune_llm is False
+    assert config.tune_visual is False
+    assert config.use_relative_actions is False
     assert config.relative_exclude_joints == ["gripper"]
+
+
+def test_groot_n1_7_internal_config_ignores_upstream_flash_attention_flag():
+    pytest.importorskip("transformers")
+
+    from lerobot.policies.groot.groot_n1_7 import GR00TN17Config
+
+    config = GR00TN17Config(use_flash_attention=True)
+
+    assert not hasattr(config, "use_flash_attention")
+    assert config.tune_llm is False
+    assert config.tune_visual is False
 
 
 @pytest.mark.parametrize("legacy_version", ["n1.5", "n1_5", "n15", "1.5"])
@@ -2751,7 +2766,6 @@ def test_qwen3_backbone_uses_nested_transformers_model_contract(monkeypatch):
         select_layer=2,
         tune_llm=False,
         tune_visual=False,
-        use_flash_attention=False,
     )
 
     assert not hasattr(backbone.model, "language_model")

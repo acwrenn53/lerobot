@@ -319,13 +319,9 @@ class GrootConfig(PreTrainedConfig):
     # None keeps the checkpoint value (GR00T N1.7 default: 6.0).
     rtc_ramp_rate: float | None = None
 
-    # Inference-time knob: Whether to request the flash-attention-2 kernel for the Qwen3-VL backbone.
-    # If flash-attn is absent, the backbone falls back to SDPA.
-    use_flash_attention: bool = True
-
     # Enable GR00T-style state-relative action chunks (action chunk expressed relative to the current
     # observation state).
-    use_relative_actions: bool = True
+    use_relative_actions: bool = False
 
     # relative_exclude_joints names the action dimensions that stay absolute; the match is
     # substring/case-insensitive against the dataset action feature names. The default keeps the

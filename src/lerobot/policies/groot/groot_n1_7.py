@@ -83,11 +83,10 @@ GR00T_N1_7_DEFAULTS: dict[str, Any] = {
     "model_name": "nvidia/Cosmos-Reason2-2B",
     "tune_top_llm_layers": 0,
     "backbone_embedding_dim": 2048,
-    "tune_llm": True,
-    "tune_visual": True,
+    "tune_llm": False,
+    "tune_visual": False,
     "select_layer": 16,
     "reproject_vision": False,
-    "use_flash_attention": True,
     "load_bf16": True,
     "image_crop_size": N1_7_DEFAULT_IMAGE_CROP_SIZE,
     "image_target_size": N1_7_DEFAULT_IMAGE_TARGET_SIZE,
@@ -156,6 +155,9 @@ class GR00TN17Config(PretrainedConfig):
     _defaults = GR00T_N1_7_DEFAULTS
 
     def __init__(self, **kwargs):
+        # The upstream checkpoint requests Flash Attention, but LeRobot intentionally supports only
+        # PyTorch SDPA for this backbone.
+        kwargs.pop("use_flash_attention", None)
         super().__init__(**kwargs)
         for key, value in GR00T_N1_7_DEFAULTS.items():
             setattr(self, key, deepcopy(kwargs.pop(key, value)))
@@ -255,7 +257,6 @@ class Qwen3Backbone(nn.Module):
         tune_visual: bool = False,
         select_layer: int = -1,
         reproject_vision: bool = False,
-        use_flash_attention: bool = False,
         load_bf16: bool = False,
         tune_top_llm_layers: int = 0,
         transformers_loading_kwargs: dict[str, Any] | None = None,
@@ -268,17 +269,10 @@ class Qwen3Backbone(nn.Module):
                 "Install a transformers version with Qwen3-VL support."
             )
         super().__init__()
-        transformers_loading_kwargs = transformers_loading_kwargs or {"trust_remote_code": True}
+        transformers_loading_kwargs = dict(transformers_loading_kwargs or {"trust_remote_code": True})
+        transformers_loading_kwargs.pop("attn_implementation", None)
 
-        extra_kwargs: dict[str, Any] = {}
-        if use_flash_attention:
-            try:
-                import flash_attn  # noqa: F401
-
-                extra_kwargs["attn_implementation"] = "flash_attention_2"
-            except ImportError:
-                logger.warning("flash_attn is not installed. Falling back to SDPA attention.")
-                extra_kwargs["attn_implementation"] = "sdpa"
+        extra_kwargs: dict[str, Any] = {"attn_implementation": "sdpa"}
         if load_bf16:
             extra_kwargs["torch_dtype"] = torch.bfloat16
 
@@ -376,12 +370,10 @@ class Qwen3Backbone(nn.Module):
     def _ensure_legacy_qwen3_position_ids(self, model_input: dict[str, torch.Tensor]) -> None:
         """Restore the Qwen3-VL text position ids used by older Transformers releases.
 
-        Transformers 5.x computes 3-row multimodal RoPE ids for Qwen3-VL and then
-        drops text position ids before calling text-layer flash attention. GR00T
-        N1.7 was aligned against the older Transformers path, where a fourth text
-        position row is forwarded alongside the temporal/height/width rows. Adding
-        the row here preserves the newer multimodal position computation while
-        keeping flash attention on the legacy code path.
+        Transformers 5.x computes 3-row multimodal RoPE ids for Qwen3-VL. GR00T N1.7
+        was aligned against the older Transformers path, where a fourth text position
+        row is forwarded alongside the temporal/height/width rows. Adding the row here
+        preserves the expected position encoding across Transformers versions.
         """
 
         if "position_ids" in model_input:
@@ -824,7 +816,6 @@ class GR00TN17(PreTrainedModel):
             tune_visual=config.tune_visual,
             select_layer=config.select_layer,
             reproject_vision=config.reproject_vision,
-            use_flash_attention=config.use_flash_attention,
             load_bf16=config.load_bf16,
             tune_top_llm_layers=config.tune_top_llm_layers,
             transformers_loading_kwargs=transformers_loading_kwargs,
