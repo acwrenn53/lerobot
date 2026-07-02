@@ -45,16 +45,16 @@ pytestmark = pytest.mark.skipif(
 # N1.7 internally uses a 40-step action chunk, 132-dim state/action, and 256px images
 # (see GrootConfig.__post_init__). Use a chunk-sized action horizon so the dummy batch
 # matches the model's native action space.
-DUMMY_STATE_DIM = 44
-DUMMY_ACTION_DIM = 44
+DUMMY_STATE_DIM = 49
+DUMMY_ACTION_DIM = 53
 DUMMY_ACTION_HORIZON = 40
 IMAGE_SIZE = 256
 DEVICE = auto_select_torch_device()
 # GR00T N1.7 checkpoint (N1.5 is no longer supported). The N1.7-3B base model loads
 # via GrootPolicy.from_pretrained with root-level sharded safetensors.
 MODEL_PATH = "nvidia/GR00T-N1.7-3B"
-# Valid N1.7 embodiment tag carried by the checkpoint metadata.
-EMBODIMENT_TAG = "gr1_unified"
+# Serialized base-checkpoint embodiment with one ego-view camera.
+EMBODIMENT_TAG = "real_g1_relative_eef_relative_joints"
 
 
 def cleanup_memory():
@@ -90,6 +90,7 @@ def set_seed_all(seed: int):
 def instantiate_lerobot_groot(
     from_pretrained: bool = False,
     model_path: str = MODEL_PATH,
+    use_checkpoint_processor: bool = True,
 ) -> tuple[
     GrootPolicy,
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
@@ -107,7 +108,6 @@ def instantiate_lerobot_groot(
             base_model_path=model_path,
             n_action_steps=DUMMY_ACTION_HORIZON,
             chunk_size=DUMMY_ACTION_HORIZON,
-            image_size=[IMAGE_SIZE, IMAGE_SIZE],
             device=DEVICE,
             embodiment_tag=EMBODIMENT_TAG,
         )
@@ -116,9 +116,15 @@ def instantiate_lerobot_groot(
     policy.to(DEVICE)
     policy.config.device = DEVICE
 
+    processor_config = policy.config
+    if not use_checkpoint_processor:
+        processor_config = deepcopy(policy.config)
+        processor_config.base_model_path = "unavailable/local-only-checkpoint"
+        processor_config.use_relative_actions = False
+
     preprocessor, postprocessor = make_groot_pre_post_processors(
-        config=policy.config,
-        dataset_stats=None,  # Pass None for dataset_stats to disable normalization (original GR00T doesn't normalize)
+        config=processor_config,
+        dataset_stats=None,
     )
 
     return (policy, preprocessor, postprocessor)
@@ -165,6 +171,7 @@ def test_lerobot_groot_inference():
         from_pretrained=True
     )
     batch = create_dummy_data()
+    batch.pop("action")
 
     print("\n[LeRobot] Running inference...")
     lerobot_policy.eval()
@@ -174,13 +181,14 @@ def test_lerobot_groot_inference():
     torch.manual_seed(42)
 
     with torch.no_grad():
-        lerobot_action = lerobot_policy.select_action(batch_lerobot_processed)
+        lerobot_action_chunk = lerobot_policy.predict_action_chunk(batch_lerobot_processed)
 
-    print(f"\nInference successful. Output action shape: {lerobot_action.shape}")
+    print(f"\nInference successful. Output action shape: {lerobot_action_chunk.shape}")
     print("Output actions (first 5 dims):")
-    print(lerobot_action[:, :5])
+    print(lerobot_action_chunk[0, 0, :5])
 
-    lerobot_action = lerobot_postprocessor(lerobot_action)
+    decoded_action_chunk = lerobot_postprocessor(lerobot_action_chunk)
+    assert decoded_action_chunk.shape == (2, DUMMY_ACTION_HORIZON, DUMMY_ACTION_DIM)
 
     del lerobot_policy, lerobot_preprocessor, lerobot_postprocessor, batch
     cleanup_memory()
@@ -195,7 +203,9 @@ def test_lerobot_groot_forward_pass():
     set_seed_all(42)
 
     # Instantiate policy and processors
-    lerobot_policy, lerobot_preprocessor, _ = instantiate_lerobot_groot(from_pretrained=True)
+    lerobot_policy, lerobot_preprocessor, _ = instantiate_lerobot_groot(
+        from_pretrained=True, use_checkpoint_processor=False
+    )
     batch = create_dummy_data()
 
     lerobot_policy.eval()

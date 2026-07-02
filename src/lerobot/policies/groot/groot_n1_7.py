@@ -73,45 +73,40 @@ def _tie_unused_qwen_lm_head(model: nn.Module) -> None:
     lm_head.weight = embedding_weight
 
 
+N1_7_INPUT_EMBEDDING_DIM = 1536
+N1_7_STATE_HISTORY_LENGTH = 1
+N1_7_ATTEND_TEXT_EVERY_N_BLOCKS = 2
+
 GR00T_N1_7_DEFAULTS: dict[str, Any] = {
     "model_dtype": "bfloat16",
     "dtype": "bfloat16",
     "model_name": "nvidia/Cosmos-Reason2-2B",
-    "backbone_model_type": "qwen",
-    "model_revision": None,
     "tune_top_llm_layers": 0,
     "backbone_embedding_dim": 2048,
-    "tune_llm": False,
-    "tune_visual": False,
+    "tune_llm": True,
+    "tune_visual": True,
     "select_layer": 16,
     "reproject_vision": False,
-    "use_flash_attention": False,
-    "load_bf16": False,
-    "backbone_trainable_params_fp32": True,
+    "use_flash_attention": True,
+    "load_bf16": True,
     "image_crop_size": N1_7_DEFAULT_IMAGE_CROP_SIZE,
     "image_target_size": N1_7_DEFAULT_IMAGE_TARGET_SIZE,
-    "shortest_image_edge": None,
-    "crop_fraction": None,
-    "random_rotation_angle": None,
-    "color_jitter_params": None,
-    "use_albumentations_transforms": True,
-    "extra_augmentation_config": None,
+    "shortest_image_edge": 256,
+    "crop_fraction": 0.95,
+    "random_rotation_angle": 0,
+    "color_jitter_params": {"brightness": 0.3, "contrast": 0.4, "hue": 0.08, "saturation": 0.5},
     "formalize_language": True,
     "apply_sincos_state_encoding": False,
     "use_percentiles": True,
-    "use_relative_action": False,
     "max_state_dim": 132,
     "max_action_dim": 132,
     "action_horizon": 40,
     "hidden_size": 1024,
-    "input_embedding_dim": 1536,
-    "state_history_length": 1,
     "add_pos_embed": True,
     "attn_dropout": 0.2,
     "use_vlln": True,
     "max_seq_len": 1024,
     "use_alternate_vl_dit": True,
-    "attend_text_every_n_blocks": 2,
     "diffusion_model_cfg": {
         "positional_embeddings": None,
         "num_layers": 32,
@@ -263,7 +258,6 @@ class Qwen3Backbone(nn.Module):
         use_flash_attention: bool = False,
         load_bf16: bool = False,
         tune_top_llm_layers: int = 0,
-        trainable_params_fp32: bool = False,
         transformers_loading_kwargs: dict[str, Any] | None = None,
         load_pretrained_weights: bool = True,
     ):
@@ -307,7 +301,7 @@ class Qwen3Backbone(nn.Module):
 
         self.select_layer = select_layer
         self.set_trainable_parameters(tune_llm, tune_visual, tune_top_llm_layers)
-        if load_bf16 and trainable_params_fp32:
+        if load_bf16:
             for parameter in self.parameters():
                 if parameter.requires_grad:
                     parameter.data = parameter.data.to(torch.float32)
@@ -467,13 +461,13 @@ class GR00TN17ActionHead(nn.Module):
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
-        self.input_embedding_dim = config.input_embedding_dim
+        self.input_embedding_dim = N1_7_INPUT_EMBEDDING_DIM
 
         if config.use_alternate_vl_dit:
             self.model = AlternateVLDiT(
                 **config.diffusion_model_cfg,
                 cross_attention_dim=config.backbone_embedding_dim,
-                attend_text_every_n_blocks=config.attend_text_every_n_blocks,
+                attend_text_every_n_blocks=N1_7_ATTEND_TEXT_EVERY_N_BLOCKS,
             )
         else:
             self.model = DiT(
@@ -486,7 +480,7 @@ class GR00TN17ActionHead(nn.Module):
         self.num_inference_timesteps = config.num_inference_timesteps
         self.state_encoder = CategorySpecificMLP(
             num_categories=config.max_num_embodiments,
-            input_dim=config.max_state_dim * config.state_history_length,
+            input_dim=config.max_state_dim * N1_7_STATE_HISTORY_LENGTH,
             hidden_dim=self.hidden_size,
             output_dim=self.input_embedding_dim,
         )
@@ -571,7 +565,7 @@ class GR00TN17ActionHead(nn.Module):
         device = vl_embeds.device
         embodiment_id = action_input.embodiment_id
 
-        if action_input.state.shape[1] != self.config.state_history_length:
+        if action_input.state.shape[1] != N1_7_STATE_HISTORY_LENGTH:
             raise ValueError("state history length does not match GR00T N1.7 config.")
         state = action_input.state.view(action_input.state.shape[0], 1, -1)
         state_features = self.state_encoder(state, embodiment_id)
@@ -633,7 +627,7 @@ class GR00TN17ActionHead(nn.Module):
     def _encode_features(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
         backbone_output = self.process_backbone_output(backbone_output)
         state = action_input.state
-        if state.shape[1] != self.config.state_history_length:
+        if state.shape[1] != N1_7_STATE_HISTORY_LENGTH:
             raise ValueError("state history length does not match GR00T N1.7 config.")
         state = state.view(state.shape[0], 1, -1)
         state_features = self.state_encoder(state, action_input.embodiment_id)
@@ -804,13 +798,6 @@ def _cosmos_reason2_qwen3_vl_config() -> PretrainedConfig:
 def get_backbone_cls(config: GR00TN17Config):
     if "nvidia/Cosmos-Reason2" in config.model_name or "Qwen/Qwen3-VL" in config.model_name:
         return Qwen3Backbone
-    if config.backbone_model_type == "qwen":
-        logger.warning(
-            "Unrecognized GR00T N1.7 backbone model name '%s'; assuming a Qwen3-VL-compatible "
-            "backbone because backbone_model_type='qwen'.",
-            config.model_name,
-        )
-        return Qwen3Backbone
     raise ValueError(f"Unsupported GR00T N1.7 backbone model: {config.model_name}")
 
 
@@ -840,7 +827,6 @@ class GR00TN17(PreTrainedModel):
             use_flash_attention=config.use_flash_attention,
             load_bf16=config.load_bf16,
             tune_top_llm_layers=config.tune_top_llm_layers,
-            trainable_params_fp32=config.backbone_trainable_params_fp32,
             transformers_loading_kwargs=transformers_loading_kwargs,
             load_pretrained_weights=load_backbone_weights,
         )

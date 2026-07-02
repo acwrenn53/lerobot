@@ -39,11 +39,11 @@ from lerobot.policies.groot.configuration_groot import (
 )
 from lerobot.policies.groot.modeling_groot import GrootPolicy
 from lerobot.policies.groot.processor_groot import (
+    N1_7_NATIVE_ACTION_HORIZON,
     GrootActionUnpackUnnormalizeStep,
     GrootN17ActionDecodeStep,
     GrootN17PackInputsStep,
     GrootN17VLMEncodeStep,
-    N1_7_NATIVE_ACTION_HORIZON,
     _make_relative_action_training_stats,
     _transform_n1_7_image_for_vlm_albumentations,
     _transform_n1_7_image_for_vlm_torch,
@@ -78,16 +78,13 @@ def _groot_config() -> GrootConfig:
         output_features=output_features,
         device="cpu",
         use_bf16=False,
+        use_relative_actions=False,
         **kwargs,
     )
 
 
 def _native_action_chunk(rows: list[list[float]]) -> torch.Tensor:
-    chunk = torch.tensor(rows, dtype=torch.float32)
-    if chunk.shape[0] >= N1_7_NATIVE_ACTION_HORIZON:
-        return chunk[:N1_7_NATIVE_ACTION_HORIZON]
-    tail = chunk[-1:].repeat(N1_7_NATIVE_ACTION_HORIZON - chunk.shape[0], 1)
-    return torch.cat([chunk, tail], dim=0)
+    return torch.tensor(rows, dtype=torch.float32)
 
 
 def _raw_n1_7_libero_config(model_path) -> GrootConfig:
@@ -239,7 +236,6 @@ def _write_raw_n1_7_libero_checkpoint(path):
             {
                 "processor_class": "Gr00tN1d7Processor",
                 "processor_kwargs": {
-                    "clip_outliers": True,
                     "formalize_language": True,
                     "image_crop_size": [230, 230],
                     "image_target_size": [256, 256],
@@ -365,6 +361,9 @@ def test_groot_defaults_use_n1_7():
     assert config.chunk_size == 40
     assert config.n_action_steps == 40
     assert len(config.action_delta_indices) == 40
+    assert config.use_flash_attention is True
+    assert config.use_relative_actions is True
+    assert config.relative_exclude_joints == ["gripper"]
 
 
 @pytest.mark.parametrize("legacy_version", ["n1.5", "n1_5", "n15", "1.5"])
@@ -592,7 +591,6 @@ def test_raw_n1_7_libero_checkpoint_processors_use_checkpoint_assets(tmp_path):
     assert pack_inputs.action_horizon == 40
     assert pack_inputs.max_state_dim == 132
     assert pack_inputs.max_action_dim == 132
-    assert pack_inputs.clip_outliers is True
     assert pack_inputs.video_modality_keys == ["image", "wrist_image"]
     assert pack_inputs.stats[OBS_STATE]["min"] == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
     assert pack_inputs.stats[OBS_STATE]["max"] == [
@@ -693,7 +691,6 @@ def test_groot_n1_7_saved_processors_round_trip_checkpoint_specific_fields(tmp_p
     assert pack_inputs.valid_action_horizon == 16
     assert pack_inputs.action_horizon == 40
     assert pack_inputs.video_modality_keys == ["image", "wrist_image"]
-    assert pack_inputs.clip_outliers is True
     assert vlm_encode.letter_box_transform is False
     torch.testing.assert_close(
         pack_inputs.stats[OBS_STATE]["min"],
@@ -816,7 +813,6 @@ def test_groot_n1_7_pack_inputs_rejects_state_dim_above_core_max():
     step = GrootN17PackInputsStep(
         max_state_dim=2,
         max_action_dim=4,
-        normalize_min_max=False,
     )
     transition = {
         TransitionKey.OBSERVATION: {
@@ -834,7 +830,6 @@ def test_groot_n1_7_pack_inputs_rejects_action_shape_above_core_limits():
         action_horizon=2,
         max_state_dim=2,
         max_action_dim=2,
-        normalize_min_max=False,
     )
     transition = {
         TransitionKey.OBSERVATION: {
@@ -858,8 +853,6 @@ def test_groot_n1_7_pack_inputs_clips_and_masks_only_valid_action_horizon():
         valid_action_horizon=16,
         max_state_dim=4,
         max_action_dim=4,
-        normalize_min_max=True,
-        clip_outliers=True,
         stats={
             OBS_STATE: {"min": [0.0, 0.0], "max": [1.0, 1.0]},
             ACTION: {"min": [0.0, 0.0], "max": [1.0, 1.0]},
@@ -893,8 +886,6 @@ def test_groot_n1_7_pack_inputs_normalizes_state_with_q01_q99_clips_and_pads():
         action_horizon=4,
         max_state_dim=6,
         max_action_dim=7,
-        normalize_min_max=True,
-        clip_outliers=True,
         stats={
             OBS_STATE: {
                 "min": [0.0, 10.0, -2.0, 4.0],
@@ -920,8 +911,6 @@ def test_groot_n1_7_libero_open_gripper_state_normalizes_near_core_oracle():
         action_horizon=40,
         max_state_dim=132,
         max_action_dim=7,
-        normalize_min_max=True,
-        clip_outliers=True,
         stats={
             OBS_STATE: {
                 "min": [
@@ -992,8 +981,6 @@ def test_groot_n1_7_pack_inputs_normalizes_action_chunk_per_dimension_before_pad
         valid_action_horizon=3,
         max_state_dim=4,
         max_action_dim=5,
-        normalize_min_max=True,
-        clip_outliers=True,
         stats={
             OBS_STATE: {"min": [0.0, 0.0], "max": [1.0, 1.0]},
             ACTION: {
@@ -1047,7 +1034,6 @@ def test_groot_n1_7_pack_inputs_raises_when_relative_groups_cannot_normalize():
         valid_action_horizon=3,
         max_state_dim=2,
         max_action_dim=2,
-        normalize_min_max=True,
         raw_stats={
             "state": {"single_arm": {"min": [0.0, 0.0], "max": [1.0, 1.0]}},
             "action": {"single_arm": {"min": [0.0, 0.0], "max": [1.0, 1.0]}},
@@ -1081,8 +1067,6 @@ def test_groot_n1_7_pack_inputs_trains_native_relative_groups_with_absolute_grip
         valid_action_horizon=2,
         max_state_dim=6,
         max_action_dim=6,
-        normalize_min_max=True,
-        clip_outliers=False,
         stats={
             OBS_STATE: {
                 "min": [-100.0, -100.0, -100.0, -100.0, -100.0, 0.0],
@@ -1168,7 +1152,6 @@ def test_groot_n1_7_pack_inputs_adds_inference_action_horizon_mask():
         valid_action_horizon=16,
         max_state_dim=8,
         max_action_dim=7,
-        normalize_min_max=False,
     )
     transition = {
         TransitionKey.OBSERVATION: {
@@ -1192,7 +1175,6 @@ def test_groot_n1_7_pack_inputs_masks_padded_action_horizons():
         valid_action_horizon=4,
         max_state_dim=3,
         max_action_dim=5,
-        normalize_min_max=False,
     )
     action = torch.arange(2 * 4 * 3, dtype=torch.float32).view(2, 4, 3)
     action_is_pad = torch.tensor(
@@ -1231,7 +1213,6 @@ def test_groot_n1_7_pack_inputs_masks_padded_action_horizons():
 
 def test_groot_n1_7_pack_inputs_orders_video_by_checkpoint_modality_keys():
     step = GrootN17PackInputsStep(
-        normalize_min_max=False,
         video_modality_keys=["image", "wrist_image"],
     )
     transition = {
@@ -1258,8 +1239,6 @@ def test_groot_n1_7_pack_inputs_orders_video_by_checkpoint_modality_keys():
 def test_groot_n1_7_postprocessor_clips_normalized_action_before_unnormalizing():
     step = GrootActionUnpackUnnormalizeStep(
         env_action_dim=3,
-        normalize_min_max=True,
-        clip_normalized_action=True,
         stats={
             ACTION: {
                 "min": [0.0, 0.0, 0.0],
@@ -1372,7 +1351,6 @@ def test_groot_n1_7_action_decode_truncates_to_valid_horizon_for_relative_stats(
     pack_step = GrootN17PackInputsStep(
         raw_stats=raw_stats,
         modality_config=modality_config,
-        normalize_min_max=False,
     )
     pack_step(
         {
@@ -1425,7 +1403,6 @@ def test_groot_n1_7_action_decode_rejects_stepwise_native_relative_actions():
     pack_step = GrootN17PackInputsStep(
         raw_stats=raw_stats,
         modality_config=modality_config,
-        normalize_min_max=False,
     )
     pack_step(
         {
@@ -1487,7 +1464,7 @@ def test_groot_n1_7_fallback_processors_wire_libero_transform_to_postprocessor()
     action_decode_step = next(
         step for step in postprocessor.steps if isinstance(step, GrootActionUnpackUnnormalizeStep)
     )
-    assert action_decode_step.libero_gripper_action is True
+    assert action_decode_step.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO
 
 
 def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_transform(tmp_path):
@@ -1507,6 +1484,7 @@ def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_tr
         output_features=output_features,
         device="cpu",
         use_bf16=False,
+        use_relative_actions=False,
         action_decode_transform=None,
     )
     preprocessor, postprocessor = make_groot_pre_post_processors(
@@ -1524,13 +1502,14 @@ def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_tr
         for step in saved_postprocessor["steps"]
         if step["registry_name"] == "groot_action_unpack_unnormalize_v2"
     )
-    assert saved_decode_config["libero_gripper_action"] is False
+    assert saved_decode_config["action_decode_transform"] is None
 
     enabled_config = GrootConfig(
         input_features=input_features,
         output_features=output_features,
         device="cpu",
         use_bf16=False,
+        use_relative_actions=False,
         action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
     )
     _, loaded_postprocessor = make_pre_post_processors(enabled_config, pretrained_path=str(save_dir))
@@ -1538,7 +1517,7 @@ def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_tr
         step for step in loaded_postprocessor.steps if isinstance(step, GrootActionUnpackUnnormalizeStep)
     )
 
-    assert action_decode_step.libero_gripper_action is True
+    assert action_decode_step.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO
     output = action_decode_step({TransitionKey.ACTION: torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]])})
     torch.testing.assert_close(output[TransitionKey.ACTION][0, -1], torch.tensor(1.0))
 
@@ -1546,14 +1525,13 @@ def test_groot_n1_7_loaded_fallback_postprocessor_honors_config_action_decode_tr
 def test_groot_n1_7_postprocessor_converts_libero_gripper_convention():
     step = GrootActionUnpackUnnormalizeStep(
         env_action_dim=7,
-        normalize_min_max=True,
         stats={
             ACTION: {
                 "min": [0.0] * 7,
                 "max": [1.0] * 7,
             }
         },
-        libero_gripper_action=True,
+        action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
     )
     transition = {
         TransitionKey.ACTION: torch.tensor(
@@ -1572,15 +1550,13 @@ def test_groot_n1_7_postprocessor_converts_libero_gripper_convention():
 def test_groot_n1_7_postprocessor_decodes_selected_action_and_gripper_thresholds():
     step = GrootActionUnpackUnnormalizeStep(
         env_action_dim=7,
-        normalize_min_max=True,
-        clip_normalized_action=True,
         stats={
             ACTION: {
                 "min": [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 0.0],
                 "max": [2.0, 14.0, 26.0, 38.0, 50.0, 62.0, 1.0],
             }
         },
-        libero_gripper_action=True,
+        action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
     )
     selected_actions = torch.tensor(
         [
@@ -1600,15 +1576,13 @@ def test_groot_n1_7_postprocessor_decodes_selected_action_and_gripper_thresholds
 def test_groot_n1_7_postprocessor_decodes_action_chunks_without_dropping_timesteps():
     step = GrootActionUnpackUnnormalizeStep(
         env_action_dim=7,
-        normalize_min_max=True,
-        clip_normalized_action=True,
         stats={
             ACTION: {
                 "min": [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 0.0],
                 "max": [2.0, 14.0, 26.0, 38.0, 50.0, 62.0, 1.0],
             }
         },
-        libero_gripper_action=True,
+        action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
     )
     action_chunk = torch.tensor(
         [
@@ -1660,6 +1634,7 @@ def test_groot_from_pretrained_rejects_caller_config_mismatch_from_local_config(
 def test_groot_n1_7_processors_are_registered_lazily_without_external_gr00t():
     sys.modules.pop("gr00t", None)
     config = _groot_config()
+    config.base_model_path = "unavailable/local-only-checkpoint"
 
     preprocessor, _ = make_groot_pre_post_processors(config)
     step_types = {type(step) for step in preprocessor.steps}
@@ -1675,7 +1650,6 @@ def test_groot_n1_7_pack_inputs_preserves_per_sample_language():
         max_state_dim=4,
         max_action_dim=3,
         formalize_language=True,
-        normalize_min_max=False,
     )
     transition = {
         TransitionKey.OBSERVATION: {
@@ -1705,7 +1679,6 @@ def test_groot_n1_7_language_formalization_preserves_core_task_identifier_and_ba
         max_state_dim=8,
         max_action_dim=7,
         formalize_language=True,
-        normalize_min_max=False,
     )
     transition = {
         TransitionKey.OBSERVATION: {
@@ -2083,7 +2056,6 @@ def test_groot_n1_7_saved_processors_reload_through_factory(tmp_path):
 
     pack_step = next(step for step in loaded_preprocessor.steps if isinstance(step, GrootN17PackInputsStep))
     unpack_step = loaded_postprocessor.steps[0]
-    assert pack_step.normalize_min_max
     torch.testing.assert_close(pack_step.stats[OBS_STATE]["min"], dataset_stats[OBS_STATE]["min"])
     torch.testing.assert_close(pack_step.stats[ACTION]["max"], dataset_stats[ACTION]["max"])
     torch.testing.assert_close(unpack_step.stats[OBS_STATE]["min"], dataset_stats[OBS_STATE]["min"])
@@ -2114,7 +2086,6 @@ def test_groot_n1_7_saved_processors_reload_through_factory_preserves_saved_stat
 
     pack_step = next(step for step in loaded_preprocessor.steps if isinstance(step, GrootN17PackInputsStep))
     unpack_step = loaded_postprocessor.steps[0]
-    assert pack_step.normalize_min_max
     torch.testing.assert_close(pack_step.stats[OBS_STATE]["min"], saved_stats[OBS_STATE]["min"])
     torch.testing.assert_close(pack_step.stats[ACTION]["max"], saved_stats[ACTION]["max"])
     torch.testing.assert_close(unpack_step.stats[OBS_STATE]["min"], saved_stats[OBS_STATE]["min"])
@@ -2138,6 +2109,8 @@ def test_groot_n1_7_relative_action_training_processors_save_native_grouped_stat
         device="cpu",
         use_bf16=False,
         action_decode_transform=None,
+        chunk_size=2,
+        n_action_steps=2,
         use_relative_actions=True,
         relative_exclude_joints=["gripper"],
     )
@@ -2213,6 +2186,9 @@ def test_groot_n1_7_relative_action_training_processors_save_native_grouped_stat
         if step.get("registry_name") == "groot_n1_7_pack_inputs_v1"
     )
     pack_config = pack_entry["config"]
+    assert pack_config["action_horizon"] == N1_7_NATIVE_ACTION_HORIZON
+    assert pack_config["valid_action_horizon"] == config.chunk_size
+    assert pack_config["modality_config"]["action"]["delta_indices"] == list(range(config.chunk_size))
     assert pack_config["modality_config"]["action"]["modality_keys"] == ["single_arm", "gripper"]
     assert pack_config["modality_config"]["action"]["action_configs"] == [
         {"rep": "RELATIVE", "type": "NON_EEF", "format": "DEFAULT", "state_key": None},
@@ -2223,15 +2199,13 @@ def test_groot_n1_7_relative_action_training_processors_save_native_grouped_stat
         [-2.0, -3.0, -4.0, -5.0, -6.0],
         [1.0, 2.0, 3.0, 4.0, 5.0],
     ]
-    assert len(pack_relative_min) == N1_7_NATIVE_ACTION_HORIZON
-    assert (
-        pack_config["raw_stats"]["relative_action"]["single_arm"]["count"] == [2] * N1_7_NATIVE_ACTION_HORIZON
-    )
+    assert len(pack_relative_min) == config.chunk_size
+    assert pack_config["raw_stats"]["relative_action"]["single_arm"]["count"] == [2] * config.chunk_size
     assert pack_config["raw_stats"]["action"]["gripper"]["min"] == [0.0]
     assert pack_config["raw_stats"]["action"]["gripper"]["max"] == [100.0]
 
     pack_state = load_file(tmp_path / pack_entry["state_file"])
-    expected_flat_dim = N1_7_NATIVE_ACTION_HORIZON * 5 + 1
+    expected_flat_dim = config.chunk_size * 5 + 1
     assert pack_state[f"{ACTION}.min"].shape == (expected_flat_dim,)
     assert pack_state[f"{ACTION}.max"].shape == (expected_flat_dim,)
     torch.testing.assert_close(pack_state[f"{ACTION}.min"][:10], expected_relative_action_min_prefix)
@@ -2255,11 +2229,8 @@ def test_groot_n1_7_relative_action_training_processors_save_native_grouped_stat
         [-1.0, -2.0, -3.0, -4.0, -5.0],
         [2.0, 3.0, 4.0, 5.0, 6.0],
     ]
-    assert len(decode_relative_max) == N1_7_NATIVE_ACTION_HORIZON
-    assert (
-        decode_config["raw_stats"]["relative_action"]["single_arm"]["count"]
-        == [2] * N1_7_NATIVE_ACTION_HORIZON
-    )
+    assert len(decode_relative_max) == config.chunk_size
+    assert decode_config["raw_stats"]["relative_action"]["single_arm"]["count"] == [2] * config.chunk_size
     assert decode_config["raw_stats"]["action"]["gripper"]["max"] == [100.0]
 
 
@@ -2339,9 +2310,7 @@ def test_groot_n1_7_relative_action_processors_compute_stats_from_runtime_datase
         assert kwargs["root"] == runtime_meta.root
         assert kwargs["revision"] == runtime_meta.revision
         assert kwargs["download_videos"] is False
-        assert kwargs["delta_timestamps"][ACTION] == [
-            index / runtime_meta.fps for index in range(N1_7_NATIVE_ACTION_HORIZON)
-        ]
+        assert kwargs["delta_timestamps"][ACTION] == [index / runtime_meta.fps for index in range(2)]
         return _RelativeStatsDataset()
 
     monkeypatch.setattr("lerobot.policies.groot.processor_groot.LeRobotDataset", _fake_lerobot_dataset)
@@ -2359,8 +2328,8 @@ def test_groot_n1_7_relative_action_processors_compute_stats_from_runtime_datase
         [-2.0, -3.0, -4.0, -5.0, -6.0],
         [1.0, 2.0, 3.0, 4.0, 5.0],
     ]
-    assert len(pack_relative_min) == N1_7_NATIVE_ACTION_HORIZON
-    assert pack_step.raw_stats["relative_action"]["single_arm"]["count"] == [2] * N1_7_NATIVE_ACTION_HORIZON
+    assert len(pack_relative_min) == config.chunk_size
+    assert pack_step.raw_stats["relative_action"]["single_arm"]["count"] == [2] * config.chunk_size
     assert pack_step.raw_stats["action"]["gripper"]["max"] == [100.0]
 
 
@@ -2495,7 +2464,7 @@ def test_groot_n1_7_generated_relative_stats_match_oss_gr00t_reference_numbers()
     torch.testing.assert_close(torch.as_tensor(relative_dataset_stats[ACTION]["std"][:3, :5]), oss_arm_std)
     torch.testing.assert_close(torch.as_tensor(relative_dataset_stats[ACTION]["q01"][:3, :5]), oss_arm_q01)
     torch.testing.assert_close(torch.as_tensor(relative_dataset_stats[ACTION]["q99"][:3, :5]), oss_arm_q99)
-    assert torch.as_tensor(relative_dataset_stats[ACTION]["min"]).shape[0] == N1_7_NATIVE_ACTION_HORIZON
+    assert torch.as_tensor(relative_dataset_stats[ACTION]["min"]).shape[0] == config.chunk_size
 
     preprocessor, postprocessor = make_groot_pre_post_processors(
         config,
@@ -2505,11 +2474,14 @@ def test_groot_n1_7_generated_relative_stats_match_oss_gr00t_reference_numbers()
     pack_step = next(step for step in preprocessor.steps if isinstance(step, GrootN17PackInputsStep))
     decode_step = next(step for step in postprocessor.steps if isinstance(step, GrootN17ActionDecodeStep))
 
+    assert pack_step.action_horizon == N1_7_NATIVE_ACTION_HORIZON
+    assert pack_step.valid_action_horizon == config.chunk_size
+    assert pack_step.modality_config["action"]["delta_indices"] == list(range(config.chunk_size))
     assert pack_step.use_percentiles is True
     pack_relative_min = torch.as_tensor(pack_step.raw_stats["relative_action"]["single_arm"]["min"])
     pack_relative_q99 = torch.as_tensor(pack_step.raw_stats["relative_action"]["single_arm"]["q99"])
-    assert pack_relative_min.shape == (N1_7_NATIVE_ACTION_HORIZON, 5)
-    assert pack_relative_q99.shape == (N1_7_NATIVE_ACTION_HORIZON, 5)
+    assert pack_relative_min.shape == (config.chunk_size, 5)
+    assert pack_relative_q99.shape == (config.chunk_size, 5)
     torch.testing.assert_close(pack_relative_min[:3], oss_arm_min)
     torch.testing.assert_close(pack_relative_q99[:3], oss_arm_q99)
     assert pack_step.stats[ACTION]["min"][:15] == pytest.approx(oss_arm_min.flatten().tolist())
@@ -2534,7 +2506,7 @@ def test_groot_n1_7_generated_relative_stats_match_oss_gr00t_reference_numbers()
     torch.testing.assert_close(packed[TransitionKey.ACTION][0, :3, :6], expected_normalized)
 
     decoded = decode_step({TransitionKey.ACTION: packed[TransitionKey.ACTION]})
-    assert decoded[TransitionKey.ACTION].shape == (1, N1_7_NATIVE_ACTION_HORIZON, 6)
+    assert decoded[TransitionKey.ACTION].shape == (1, config.chunk_size, 6)
     torch.testing.assert_close(
         decoded[TransitionKey.ACTION][:, :3],
         action_a.unsqueeze(0)[:, :3],
@@ -2697,6 +2669,7 @@ def test_groot_n1_7_select_action_uses_checkpoint_valid_horizon(tmp_path, monkey
         output_features=output_features,
         device="cpu",
         use_bf16=False,
+        use_relative_actions=False,
         n_action_steps=40,
     )
     policy = GrootPolicy(config)
@@ -2902,19 +2875,19 @@ def test_gr00t_n1_7_from_pretrained_defers_backbone_weight_loading(monkeypatch, 
     assert called["load_backbone_weights"] is False
 
 
-def test_gr00t_n1_7_action_head_meta_init_defers_beta_distribution():
+def test_gr00t_n1_7_action_head_meta_init_defers_beta_distribution(monkeypatch):
     pytest.importorskip("diffusers")
 
+    import lerobot.policies.groot.groot_n1_7 as groot_n1_7
     from lerobot.policies.groot.groot_n1_7 import GR00TN17ActionHead, GR00TN17Config
 
+    monkeypatch.setattr(groot_n1_7, "N1_7_INPUT_EMBEDDING_DIM", 32)
     config = GR00TN17Config(
         backbone_embedding_dim=32,
         hidden_size=32,
-        input_embedding_dim=32,
         max_state_dim=7,
         max_action_dim=5,
         action_horizon=4,
-        state_history_length=1,
         max_num_embodiments=4,
         use_alternate_vl_dit=False,
         use_vlln=False,
@@ -2947,22 +2920,22 @@ def test_gr00t_n1_7_action_head_meta_init_defers_beta_distribution():
     assert torch.isfinite(sample).all()
 
 
-def test_gr00t_n1_7_model_forward_with_mocked_backbone():
+def test_gr00t_n1_7_model_forward_with_mocked_backbone(monkeypatch):
     pytest.importorskip("diffusers")
     pytest.importorskip("transformers")
 
     from transformers.feature_extraction_utils import BatchFeature
 
+    import lerobot.policies.groot.groot_n1_7 as groot_n1_7
     from lerobot.policies.groot.groot_n1_7 import GR00TN17, GR00TN17Config
 
+    monkeypatch.setattr(groot_n1_7, "N1_7_INPUT_EMBEDDING_DIM", 32)
     config = GR00TN17Config(
         backbone_embedding_dim=32,
         hidden_size=32,
-        input_embedding_dim=32,
         max_state_dim=7,
         max_action_dim=5,
         action_horizon=4,
-        state_history_length=1,
         num_inference_timesteps=2,
         max_num_embodiments=4,
         use_alternate_vl_dit=False,
@@ -3010,7 +2983,7 @@ def test_gr00t_n1_7_model_forward_with_mocked_backbone():
         model = GR00TN17(config)
 
     inputs = {
-        "state": torch.randn(2, config.state_history_length, config.max_state_dim),
+        "state": torch.randn(2, groot_n1_7.N1_7_STATE_HISTORY_LENGTH, config.max_state_dim),
         "action": torch.randn(2, config.action_horizon, config.max_action_dim),
         "action_mask": torch.ones(2, config.action_horizon, config.max_action_dim),
         "embodiment_id": torch.zeros(2, dtype=torch.long),

@@ -26,6 +26,8 @@ import numpy as np
 import torch
 import torchvision.transforms.v2.functional as tv_functional
 from einops import rearrange
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError, RepositoryNotFoundError
 from torchvision.transforms import InterpolationMode
 
 from lerobot.utils.import_utils import _datasets_available, _transformers_available, require_package
@@ -100,6 +102,11 @@ from .utils import (
     stat_dim_from_entry,
 )
 
+N1_7_NATIVE_ACTION_HORIZON = 40
+N1_7_DEFAULT_IMAGE_SHORTEST_EDGE = N1_7_DEFAULT_IMAGE_TARGET_SIZE[0]
+N1_7_DEFAULT_IMAGE_CROP_FRACTION = 0.95
+
+
 N1_7_EMBODIMENT_MAPPING = {
     "oxe_droid_relative_eef_relative_joint": 24,
     "xdof_relative_eef_relative_joint": 27,
@@ -138,7 +145,6 @@ class _GrootN17CheckpointProcessorAssets:
     use_percentiles: bool
     use_relative_action: bool
     state_dropout_prob: float
-    clip_outliers: bool
     video_modality_keys: list[str] | None
     image_crop_size: list[int] | None
     image_target_size: list[int] | None
@@ -155,6 +161,24 @@ class _GrootN17ActionGroup:
     relative: bool
 
 
+def _resolve_raw_n1_7_checkpoint_path(model_path: str | Path | None) -> Path | None:
+    if model_path is None:
+        return None
+
+    path = Path(model_path).expanduser()
+    if is_raw_groot_n1_7_checkpoint(path):
+        return path if path.is_dir() else path.parent
+
+    try:
+        local_path = Path(snapshot_download(str(model_path), repo_type="model", local_files_only=True))
+    except (HFValidationError, LocalEntryNotFoundError, RepositoryNotFoundError, OSError):
+        return None
+
+    if is_raw_groot_n1_7_checkpoint(local_path):
+        return local_path
+    return None
+
+
 def _load_n1_7_checkpoint_processor_assets(config: GrootConfig) -> _GrootN17CheckpointProcessorAssets | None:
     """Load N1.7 processor settings from checkpoint sidecar JSON files.
 
@@ -162,10 +186,10 @@ def _load_n1_7_checkpoint_processor_assets(config: GrootConfig) -> _GrootN17Chec
     can keep using caller-provided dataset stats and config values.
     """
 
-    if not is_raw_groot_n1_7_checkpoint(config.base_model_path):
+    checkpoint_path = _resolve_raw_n1_7_checkpoint_path(config.base_model_path)
+    if checkpoint_path is None:
         return None
 
-    checkpoint_path = Path(config.base_model_path).expanduser()
     processor_config = read_json(checkpoint_path / "processor_config.json")
     processor_kwargs = processor_config.get("processor_kwargs", {})
     if not isinstance(processor_kwargs, dict):
@@ -199,9 +223,6 @@ def _load_n1_7_checkpoint_processor_assets(config: GrootConfig) -> _GrootN17Chec
     formalize_language = processor_kwargs.get("formalize_language", True)
     if not isinstance(formalize_language, bool):
         formalize_language = True
-    clip_outliers = processor_kwargs.get("clip_outliers", True)
-    if not isinstance(clip_outliers, bool):
-        clip_outliers = True
     use_albumentations = processor_kwargs.get("use_albumentations", False)
     if not isinstance(use_albumentations, bool):
         use_albumentations = False
@@ -228,7 +249,6 @@ def _load_n1_7_checkpoint_processor_assets(config: GrootConfig) -> _GrootN17Chec
         use_percentiles=bool(processor_kwargs.get("use_percentiles", False)),
         use_relative_action=use_relative_action,
         state_dropout_prob=state_dropout_prob,
-        clip_outliers=clip_outliers,
         video_modality_keys=video_modality_keys,
         image_crop_size=as_int_pair(processor_kwargs.get("image_crop_size")),
         image_target_size=as_int_pair(processor_kwargs.get("image_target_size")),
@@ -464,7 +484,7 @@ def _set_groot_preprocessor_training(
     """
     for step in preprocessor.steps:
         if is_dataclass(step) and any(f.name == "training" for f in fields(step)):
-            setattr(step, "training", training)
+            step.training = training
 
 
 def make_groot_pre_post_processors_from_pretrained(
@@ -592,15 +612,9 @@ def _apply_groot_action_decode_transform(
     postprocessor: PolicyProcessorPipeline,
     action_decode_transform: str | None,
 ) -> None:
-    use_libero_transform = action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO
-
     for step in postprocessor.steps:
-        if isinstance(step, GrootN17ActionDecodeStep):
+        if isinstance(step, (GrootN17ActionDecodeStep, GrootActionUnpackUnnormalizeStep)):
             step.action_decode_transform = action_decode_transform
-        elif isinstance(step, GrootActionUnpackUnnormalizeStep):
-            step.libero_gripper_action = use_libero_transform
-            if use_libero_transform:
-                step.libero_gripper_binarize = True
 
 
 def _resolve_feature_names_from_dataset_meta(dataset_meta: Any | None, feature_key: str) -> list[str] | None:
@@ -627,7 +641,7 @@ def _resolve_visual_modality_keys_from_dataset_meta(dataset_meta: Any | None) ->
         if not is_visual or not isinstance(key, str) or not key.startswith(f"{OBS_IMAGES}."):
             continue
         keys.append(key.removeprefix(f"{OBS_IMAGES}."))
-    return keys or None
+    return sorted(keys) or None
 
 
 def _as_int(value: Any) -> int:
@@ -1030,13 +1044,18 @@ def _build_n1_7_relative_action_processor_assets(
         }
         for group in groups
     ]
-    action_horizon = min(config.chunk_size, 40)
+    native_action_horizon = (
+        base_assets.max_action_horizon
+        if base_assets is not None and base_assets.max_action_horizon is not None
+        else N1_7_NATIVE_ACTION_HORIZON
+    )
+    valid_action_horizon = _n1_7_valid_action_horizon(config, native_action_horizon)
     modality_config: dict[str, Any] = {
         "state": {"modality_keys": [group.key for group in groups]},
         "action": {
             "modality_keys": [group.key for group in groups],
             "action_configs": action_configs,
-            "delta_indices": list(range(action_horizon)),
+            "delta_indices": list(range(valid_action_horizon)),
         },
     }
     video_modality_keys = (
@@ -1074,21 +1093,37 @@ def _build_n1_7_relative_action_processor_assets(
         if base_assets is not None
         else dict(N1_7_EMBODIMENT_MAPPING),
         formalize_language=base_assets.formalize_language if base_assets is not None else True,
-        valid_action_horizon=action_horizon,
-        max_action_horizon=action_horizon,
+        valid_action_horizon=valid_action_horizon,
+        max_action_horizon=native_action_horizon,
         video_horizon=base_assets.video_horizon if base_assets is not None else None,
         use_percentiles=use_percentiles,
         use_relative_action=True,
         state_dropout_prob=base_assets.state_dropout_prob if base_assets is not None else 0.0,
-        clip_outliers=base_assets.clip_outliers if base_assets is not None else True,
         video_modality_keys=video_modality_keys,
-        image_crop_size=base_assets.image_crop_size if base_assets is not None else None,
-        image_target_size=base_assets.image_target_size if base_assets is not None else None,
-        shortest_image_edge=base_assets.shortest_image_edge if base_assets is not None else None,
-        crop_fraction=base_assets.crop_fraction if base_assets is not None else None,
-        use_albumentations=base_assets.use_albumentations if base_assets is not None else False,
+        image_crop_size=base_assets.image_crop_size
+        if base_assets is not None
+        else list(N1_7_DEFAULT_IMAGE_CROP_SIZE),
+        image_target_size=base_assets.image_target_size
+        if base_assets is not None
+        else list(N1_7_DEFAULT_IMAGE_TARGET_SIZE),
+        shortest_image_edge=base_assets.shortest_image_edge
+        if base_assets is not None
+        else N1_7_DEFAULT_IMAGE_SHORTEST_EDGE,
+        crop_fraction=base_assets.crop_fraction
+        if base_assets is not None
+        else N1_7_DEFAULT_IMAGE_CROP_FRACTION,
+        use_albumentations=base_assets.use_albumentations if base_assets is not None else True,
         letter_box_transform=base_assets.letter_box_transform if base_assets is not None else False,
     )
+
+
+def _n1_7_valid_action_horizon(config: GrootConfig, max_action_horizon: int) -> int:
+    """Return the real action-delta horizon before N1.7 pads to its native capacity."""
+
+    configured_horizon = len(config.action_delta_indices)
+    if configured_horizon <= 0:
+        configured_horizon = int(config.chunk_size)
+    return min(configured_horizon, max_action_horizon)
 
 
 def make_groot_pre_post_processors(
@@ -1152,12 +1187,12 @@ def make_groot_pre_post_processors(
     action_horizon = (
         checkpoint_assets.max_action_horizon
         if checkpoint_assets is not None and checkpoint_assets.max_action_horizon is not None
-        else min(config.chunk_size, 40)
+        else N1_7_NATIVE_ACTION_HORIZON
     )
     valid_action_horizon = (
         checkpoint_assets.valid_action_horizon
         if checkpoint_assets is not None and checkpoint_assets.valid_action_horizon is not None
-        else action_horizon
+        else _n1_7_valid_action_horizon(config, action_horizon)
     )
     padded_stats = checkpoint_stats if checkpoint_has_stats else (dataset_stats or {})
     embodiment_mapping = (
@@ -1166,7 +1201,6 @@ def make_groot_pre_post_processors(
         else dict(N1_7_EMBODIMENT_MAPPING)
     )
     formalize_language = checkpoint_assets.formalize_language if checkpoint_assets is not None else True
-    clip_outliers = checkpoint_assets.clip_outliers if checkpoint_assets is not None else True
     video_modality_keys = checkpoint_assets.video_modality_keys if checkpoint_assets is not None else None
     try:
         env_action_dim = int(config.output_features[ACTION].shape[0])
@@ -1183,11 +1217,9 @@ def make_groot_pre_post_processors(
         formalize_language=formalize_language,
         embodiment_tag=config.embodiment_tag,
         embodiment_mapping=embodiment_mapping,
-        normalize_min_max=True,
         training=dataset_meta is not None,
         state_dropout_prob=(checkpoint_assets.state_dropout_prob if checkpoint_assets is not None else 0.0),
         stats=padded_stats,
-        clip_outliers=clip_outliers,
         video_modality_keys=video_modality_keys,
         raw_stats=checkpoint_assets.raw_stats if checkpoint_assets is not None else None,
         use_percentiles=checkpoint_assets.use_percentiles if checkpoint_assets is not None else False,
@@ -1208,9 +1240,9 @@ def make_groot_pre_post_processors(
     else:
         image_target_size = list(N1_7_DEFAULT_IMAGE_TARGET_SIZE)
         image_crop_size = list(N1_7_DEFAULT_IMAGE_CROP_SIZE)
-        shortest_image_edge = None
-        crop_fraction = None
-    use_albumentations = checkpoint_assets.use_albumentations if checkpoint_assets is not None else False
+        shortest_image_edge = N1_7_DEFAULT_IMAGE_SHORTEST_EDGE
+        crop_fraction = N1_7_DEFAULT_IMAGE_CROP_FRACTION
+    use_albumentations = checkpoint_assets.use_albumentations if checkpoint_assets is not None else True
     letter_box_transform = checkpoint_assets.letter_box_transform if checkpoint_assets is not None else False
 
     input_steps: list[ProcessorStep] = [
@@ -1265,9 +1297,7 @@ def make_groot_pre_post_processors(
         action_decode_step: ProcessorStep = GrootActionUnpackUnnormalizeStep(
             env_action_dim=env_action_dim,
             stats=padded_stats,
-            normalize_min_max=True,
-            clip_normalized_action=True,
-            libero_gripper_action=config.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
+            action_decode_transform=config.action_decode_transform,
         )
     else:
         action_decode_step = GrootN17ActionDecodeStep(
@@ -1497,11 +1527,9 @@ class GrootN17PackInputsStep(ProcessorStep):
     formalize_language: bool = True
     embodiment_tag: str = "new_embodiment"
     embodiment_mapping: dict[str, int] = field(default_factory=lambda: dict(N1_7_EMBODIMENT_MAPPING))
-    normalize_min_max: bool = True
     training: bool = False
     state_dropout_prob: float = 0.0
     stats: dict[str, dict[str, Any]] | None = None
-    clip_outliers: bool = True
     use_percentiles: bool = False
     video_modality_keys: list[str] | None = None
     raw_stats: dict[str, Any] | None = None
@@ -1708,8 +1736,7 @@ class GrootN17PackInputsStep(ProcessorStep):
             mask = denom != 0
             safe_denom = torch.where(mask, denom, torch.ones_like(denom))
             normalized = torch.where(mask, 2 * (group - min_t) / safe_denom - 1, torch.zeros_like(group))
-            if self.clip_outliers:
-                normalized = normalized.clamp(-1.0, 1.0)
+            normalized = normalized.clamp(-1.0, 1.0)
             normalized_groups.append(normalized)
             start_idx = end_idx
 
@@ -1758,7 +1785,7 @@ class GrootN17PackInputsStep(ProcessorStep):
             return t[:target_dim]
 
         def _min_max_norm(x: torch.Tensor, key: str) -> torch.Tensor:
-            if not self.normalize_min_max or self.stats is None or key not in self.stats:
+            if self.stats is None or key not in self.stats:
                 return x
             stats_k = self.stats[key]
             last_dim = x.shape[-1]
@@ -1769,8 +1796,7 @@ class GrootN17PackInputsStep(ProcessorStep):
             safe_denom = torch.where(mask, denom, torch.ones_like(denom))
             mapped = 2 * (x - min_v) / safe_denom - 1
             normalized = torch.where(mask, mapped, torch.zeros_like(mapped))
-            if self.clip_outliers:
-                normalized = normalized.clamp(-1.0, 1.0)
+            normalized = normalized.clamp(-1.0, 1.0)
             return normalized
 
         def _cache_raw_state(state: torch.Tensor) -> None:
@@ -1825,8 +1851,7 @@ class GrootN17PackInputsStep(ProcessorStep):
                 raise ValueError(f"State dimension {dim} exceeds max_state_dim {self.max_state_dim}.")
             _cache_raw_state(state)
             raw_state_for_action = state
-            if self.normalize_min_max:
-                state = _min_max_norm(state, OBS_STATE)
+            state = _min_max_norm(state, OBS_STATE)
             state = state.unsqueeze(1)
             if dim < self.max_state_dim:
                 pad = torch.zeros(bsz, 1, self.max_state_dim - dim, dtype=state.dtype, device=state.device)
@@ -1856,22 +1881,21 @@ class GrootN17PackInputsStep(ProcessorStep):
                 raise ValueError(f"Action dimension {dim} exceeds max_action_dim {self.max_action_dim}.")
             if raw_state_for_action is not None:
                 action = self._convert_relative_action_groups_for_training(action, raw_state_for_action)
-            if self.normalize_min_max:
-                normalized_action = self._normalize_action_groups_for_training(action)
-                if normalized_action is not None:
-                    action = normalized_action
-                elif self._uses_relative_action_groups():
-                    raise ValueError(
-                        "GrootN17PackInputsStep could not apply native grouped normalization to a "
-                        "relative-action chunk: the action layout or horizon does not match the "
-                        f"checkpoint relative_action stats (action shape {tuple(action.shape)}). The flat "
-                        "min/max fallback cannot honor per-chunk-timestep relative stats, so refusing to "
-                        "silently wrongly normalize. Recompute the relative action stats so their horizon and "
-                        "dimensions match the action chunk."
-                    )
-                else:
-                    flat = _min_max_norm(action.reshape(bsz * horizon, dim), ACTION)
-                    action = flat.view(bsz, horizon, dim)
+            normalized_action = self._normalize_action_groups_for_training(action)
+            if normalized_action is not None:
+                action = normalized_action
+            elif self._uses_relative_action_groups():
+                raise ValueError(
+                    "GrootN17PackInputsStep could not apply native grouped normalization to a "
+                    "relative-action chunk: the action layout or horizon does not match the "
+                    f"checkpoint relative_action stats (action shape {tuple(action.shape)}). The flat "
+                    "min/max fallback cannot honor per-chunk-timestep relative stats, so refusing to "
+                    "silently wrongly normalize. Recompute the relative action stats so their horizon and "
+                    "dimensions match the action chunk."
+                )
+            else:
+                flat = _min_max_norm(action.reshape(bsz * horizon, dim), ACTION)
+                action = flat.view(bsz, horizon, dim)
             valid_dim = min(dim, self.max_action_dim)
             valid_horizon = min(horizon, self.valid_action_horizon, self.action_horizon)
             if dim < self.max_action_dim:
@@ -1948,9 +1972,7 @@ class GrootN17PackInputsStep(ProcessorStep):
             "formalize_language": self.formalize_language,
             "embodiment_tag": self.embodiment_tag,
             "embodiment_mapping": self.embodiment_mapping,
-            "normalize_min_max": self.normalize_min_max,
             "state_dropout_prob": self.state_dropout_prob,
-            "clip_outliers": self.clip_outliers,
             "use_percentiles": self.use_percentiles,
             "video_modality_keys": self.video_modality_keys,
             "raw_stats": self.raw_stats,
@@ -2399,12 +2421,8 @@ class GrootN17ActionDecodeStep(ProcessorStep):
 @ProcessorStepRegistry.register(name="groot_action_unpack_unnormalize_v2")
 class GrootActionUnpackUnnormalizeStep(ProcessorStep):
     env_action_dim: int = 0
-    # Apply inverse of min-max normalization if it was used in preprocessor
-    normalize_min_max: bool = True
     stats: dict[str, dict[str, Any]] | None = None
-    clip_normalized_action: bool = False
-    libero_gripper_action: bool = False
-    libero_gripper_binarize: bool = True
+    action_decode_transform: str | None = None
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         # Expect model outputs to be in TransitionKey.ACTION as (B, T, D_model)
@@ -2421,9 +2439,8 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
         # Inverse min-max normalization mirroring _min_max_norm:
         # forward: y = 2 * (x - min) / denom - 1, with y=0 when denom==0
         # inverse: x = (y+1)/2 * denom + min, and when denom==0 -> x = min
-        if self.normalize_min_max and self.stats is not None:
-            if self.clip_normalized_action:
-                action = action.clamp(-1.0, 1.0)
+        if self.stats is not None:
+            action = action.clamp(-1.0, 1.0)
             stats_k = self.stats.get(ACTION, {})
             d = action.shape[-1]
             min_v = torch.as_tensor(
@@ -2444,12 +2461,9 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
             inv = (action + 1.0) * 0.5 * safe_denom + min_v
             action = torch.where(mask, inv, min_v)
 
-        if self.libero_gripper_action and action.shape[-1] >= 7:
+        if self.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO and action.shape[-1] >= 7:
             gripper = action[..., -1]
-            if self.libero_gripper_binarize:
-                gripper = -torch.sign(2.0 * gripper - 1.0)
-            else:
-                gripper = -(2.0 * gripper - 1.0)
+            gripper = -torch.sign(2.0 * gripper - 1.0)
             action = action.clone()
             action[..., -1] = gripper
 
@@ -2467,10 +2481,7 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
         """
         return {
             "env_action_dim": self.env_action_dim,
-            "normalize_min_max": self.normalize_min_max,
-            "clip_normalized_action": self.clip_normalized_action,
-            "libero_gripper_action": self.libero_gripper_action,
-            "libero_gripper_binarize": self.libero_gripper_binarize,
+            "action_decode_transform": self.action_decode_transform,
         }
 
     def state_dict(self) -> dict[str, torch.Tensor]:

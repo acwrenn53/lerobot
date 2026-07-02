@@ -40,7 +40,6 @@ def test_groot_n1_7_training_applies_raw_state_dropout_before_encoder():
     step = GrootN17PackInputsStep(
         max_state_dim=4,
         max_action_dim=4,
-        normalize_min_max=False,
         training=True,
         state_dropout_prob=1.0,
     )
@@ -55,7 +54,6 @@ def test_groot_n1_7_training_state_dropout_is_disabled_under_no_grad():
     step = GrootN17PackInputsStep(
         max_state_dim=4,
         max_action_dim=4,
-        normalize_min_max=False,
         training=True,
         state_dropout_prob=1.0,
     )
@@ -71,7 +69,6 @@ def test_groot_n1_7_eval_mode_state_dropout_is_inactive():
     step = GrootN17PackInputsStep(
         max_state_dim=4,
         max_action_dim=4,
-        normalize_min_max=False,
         training=False,
         state_dropout_prob=1.0,
     )
@@ -86,7 +83,6 @@ def test_groot_n1_7_pack_step_serializes_dropout_prob_but_not_training_mode():
     step = GrootN17PackInputsStep(
         max_state_dim=4,
         max_action_dim=4,
-        normalize_min_max=False,
         training=True,
         state_dropout_prob=0.2,
     )

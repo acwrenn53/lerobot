@@ -101,7 +101,6 @@ class BasicTransformerBlock(nn.Module):
         norm_type: str = "layer_norm",  # 'layer_norm', 'ada_norm', 'ada_norm_zero', 'ada_norm_single', 'ada_norm_continuous', 'layer_norm_i2vgen'
         norm_eps: float = 1e-5,
         final_dropout: bool = False,
-        attention_type: str = "default",
         positional_embeddings: str | None = None,
         num_positional_embeddings: int | None = None,
         ff_inner_dim: int | None = None,
@@ -217,7 +216,6 @@ class DiT(ModelMixin, ConfigMixin):
         dropout: float = 0.1,
         attention_bias: bool = True,
         activation_fn: str = "gelu-approximate",
-        num_embeds_ada_norm: int | None = 1000,
         upcast_attention: bool = False,
         norm_type: str = "ada_norm",
         norm_elementwise_affine: bool = False,
@@ -399,7 +397,6 @@ class SelfAttentionTransformer(ModelMixin, ConfigMixin):
         dropout: float = 0.1,
         attention_bias: bool = True,
         activation_fn: str = "gelu-approximate",
-        num_embeds_ada_norm: int | None = 1000,
         upcast_attention: bool = False,
         max_num_positional_embeddings: int = 512,
         compute_dtype=torch.float32,

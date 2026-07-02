@@ -45,7 +45,7 @@ pip install -e ".[groot]"
 
 ### Optional: Flash Attention acceleration
 
-Flash Attention is a purely optional performance optimization. **LeRobot neither installs nor requires it**, and setting it up is up to the user as it has environment-specific build requirements (a matching PyTorch/CUDA toolchain). To enable it:
+The GR00T N1.7 base config requests Flash Attention by default, but it remains a purely optional performance optimization. **LeRobot neither installs nor requires it**, and setting it up is up to the user because it has environment-specific build requirements (a matching PyTorch/CUDA toolchain):
 
 1. Install a `flash-attn` build matching your PyTorch/CUDA environment (see the [Flash Attention project](https://github.com/Dao-AILab/flash-attention)):
 
@@ -60,7 +60,7 @@ python -c "import flash_attn; print(f'Flash Attention {flash_attn.__version__} i
 
 2. Install lerobot with the groot extra.
 
-3. Opt in by passing `--policy.use_flash_attention=true` when training/evaluating GR00T. If the kernel is missing or fails to import, the backbone transparently falls back to SDPA.
+3. Train or evaluate normally. If the kernel is missing or fails to import, the backbone transparently falls back to SDPA. Pass `--policy.use_flash_attention=false` only to force SDPA.
 
 ## Usage
 

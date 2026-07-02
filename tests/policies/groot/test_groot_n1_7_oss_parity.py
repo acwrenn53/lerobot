@@ -174,7 +174,6 @@ def _state_decode_reference():
     state_min = np.concatenate((fixture["state_single_arm_q01"], fixture["state_gripper_q01"]))
     state_max = np.concatenate((fixture["state_single_arm_q99"], fixture["state_gripper_q99"]))
     pack_step = GrootN17PackInputsStep(
-        normalize_min_max=True,
         stats={OBS_STATE: {"min": state_min, "max": state_max}},
         raw_stats=raw_stats,
         modality_config=modality_config,

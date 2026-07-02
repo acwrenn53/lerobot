@@ -320,20 +320,17 @@ class GrootConfig(PreTrainedConfig):
     rtc_ramp_rate: float | None = None
 
     # Inference-time knob: Whether to request the flash-attention-2 kernel for the Qwen3-VL backbone.
-    # flash-attn is an optional, user-managed optimization; when it is absent (the default),
-    # the backbone transparently falls back to SDPA, which is numerically equivalent.
-    # Set to True only after installing a flash-attn build matching your torch/CUDA env.
-    use_flash_attention: bool = False
+    # If flash-attn is absent, the backbone falls back to SDPA.
+    use_flash_attention: bool = True
 
     # Enable GR00T-style state-relative action chunks (action chunk expressed relative to the current
     # observation state).
-    use_relative_actions: bool = False
+    use_relative_actions: bool = True
 
-    # relative_exclude_joints names the action dimensions that stay absolute; the
-    # match is substring/case-insensitive against the dataset action feature names. With the empty
-    # default every dimension is treated as relative, including the gripper -- set e.g. ["gripper"] to
-    # keep the gripper absolute, matching the Isaac-GR00T single-arm + absolute-gripper convention.
-    relative_exclude_joints: list[str] = field(default_factory=list)
+    # relative_exclude_joints names the action dimensions that stay absolute; the match is
+    # substring/case-insensitive against the dataset action feature names. The default keeps the
+    # gripper absolute, matching the public SO101 N1.7 checkpoints.
+    relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
 
     # Training parameters
     optimizer_lr: float = 1e-4
@@ -342,42 +339,15 @@ class GrootConfig(PreTrainedConfig):
     optimizer_eps: float = 1e-8
     optimizer_weight_decay: float = 1e-5
     warmup_ratio: float = 0.05
+    # Number of updates assumed by the policy training preset when converting
+    # warmup_ratio to an absolute scheduler warmup. LeRobot's top-level
+    # --steps value remains the source of truth for the actual training run.
+    max_steps: int = 10000
     use_bf16: bool = True
     # The native N1.7 fine-tuning recipe keeps model parameters in FP32 and computes under BF16 autocast.
     model_params_fp32: bool = True
 
-    # TODO(Steven): Remove these deprecated fields in a future release.
-    # Deprecated Isaac-GR00T runner / GR00T N1.5 fields, plus the (never-wired) LoRA fields — all
-    # unused by the LeRobot N1.7 implementation except the `tokenizer_assets_repo` N1.5 tripwire and
-    # the `image_size` legacy remap in __post_init__. They are kept ONLY so a config.json saved by an
-    # earlier lerobot release (notably a GR00T N1.5 checkpoint) still parses under draccus — which
-    # rejects unknown fields — and is then rejected with a clear N1.5 removal message rather than an
-    # opaque draccus decoding error.
-    image_size: tuple[int, int] = (256, 256)  # image sizing is handled by the backbone's image processor.
-    tokenizer_assets_repo: str | None = None
-    lora_rank: int = 0
-    lora_alpha: int = 16
-    lora_dropout: float = 0.1
-    lora_full_model: bool = False
-    video_backend: str = "decord"
-    balance_dataset_weights: bool = True
-    balance_trajectory_weights: bool = True
-    dataset_paths: list[str] | None = None
-    output_dir: str = "./tmp/gr00t"
-    save_steps: int = 1000
-    max_steps: int = 10000
-    batch_size: int = 32
-    dataloader_num_workers: int = 8
-    report_to: str = "wandb"
-    resume: bool = False
-
     def __post_init__(self):
-        if self.tokenizer_assets_repo is not None:
-            raise ValueError(
-                "Config sets 'tokenizer_assets_repo', which only existed for GR00T N1.5; this looks "
-                f"like a legacy GR00T N1.5 checkpoint or config. {GROOT_N1_5_REMOVAL_GUIDANCE}"
-            )
-
         self.action_decode_transform = normalize_groot_action_decode_transform(self.action_decode_transform)
         if self.base_model_path is None:
             self.base_model_path = GROOT_N1_7_BASE_MODEL
@@ -404,7 +374,6 @@ class GrootConfig(PreTrainedConfig):
             ("max_action_dim", 32, 132),
             ("chunk_size", 50, 40),
             ("n_action_steps", 50, 40),
-            ("image_size", (224, 224), (256, 256)),
         )
         for field_name, legacy_value, n1_7_value in legacy_default_remaps:
             current_value = getattr(self, field_name)
