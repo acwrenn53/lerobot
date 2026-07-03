@@ -1119,12 +1119,13 @@ def make_groot_pre_post_processors(
     Args:
         config: Groot configuration containing data_config, embodiment_tag, etc.
         dataset_stats: Optional per-key min/max statistics for normalization before padding.
+        dataset_meta: Optional dataset metadata used to configure training-time processing and relative-action
+            statistics.
 
     Returns:
         Tuple of (preprocessor, postprocessor) pipelines
     """
 
-    dataset_meta = dataset_meta or getattr(config, "_runtime_dataset_meta", None)
     checkpoint_assets = _load_n1_7_checkpoint_processor_assets(config)
     checkpoint_stats = checkpoint_assets.stats if checkpoint_assets is not None else None
     checkpoint_has_stats = has_modality_stats(checkpoint_stats)

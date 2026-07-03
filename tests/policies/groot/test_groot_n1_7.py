@@ -2263,7 +2263,7 @@ def test_groot_n1_7_relative_action_training_processors_save_native_grouped_stat
     assert decode_config["raw_stats"]["action"]["gripper"]["max"] == [100.0]
 
 
-def test_groot_n1_7_relative_action_processors_compute_stats_from_runtime_dataset_meta(monkeypatch, tmp_path):
+def test_groot_n1_7_relative_action_processors_compute_stats_from_dataset_meta(monkeypatch, tmp_path):
     pytest.importorskip("datasets")
 
     input_features, output_features = _groot_features(state_dim=6, action_dim=6)
@@ -2345,9 +2345,12 @@ def test_groot_n1_7_relative_action_processors_compute_stats_from_runtime_datase
         return _RelativeStatsDataset()
 
     monkeypatch.setattr("lerobot.policies.groot.processor_groot.LeRobotDataset", _fake_lerobot_dataset)
-    config._runtime_dataset_meta = runtime_meta
 
-    preprocessor, postprocessor = make_groot_pre_post_processors(config, dataset_stats=absolute_dataset_stats)
+    preprocessor, postprocessor = make_groot_pre_post_processors(
+        config,
+        dataset_stats=absolute_dataset_stats,
+        dataset_meta=runtime_meta,
+    )
 
     assert not any(isinstance(step, RelativeActionsProcessorStep) for step in preprocessor.steps)
     assert isinstance(postprocessor.steps[0], GrootN17ActionDecodeStep)
