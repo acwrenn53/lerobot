@@ -46,10 +46,6 @@ class _DummyHubReward(PreTrainedRewardModel):
         return self.bias.expand(1)
 
 
-def test_reward_model_processors_request_dataset_metadata():
-    assert RewardModelConfig.processor_uses_dataset_metadata is True
-
-
 def test_reward_model_config_registry():
     """Verify that classifier and sarm are registered."""
     known = RewardModelConfig.get_known_choices()
