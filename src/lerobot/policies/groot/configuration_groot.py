@@ -18,6 +18,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig, DiffuserSchedulerConfig
@@ -242,6 +243,8 @@ def _infer_groot_model_version_from_config(config: dict) -> str | None:
 @dataclass
 class GrootConfig(PreTrainedConfig):
     """Configuration for Groot policy wrapper."""
+
+    processor_uses_dataset_metadata: ClassVar[bool] = True
 
     # Basic policy settings
     n_obs_steps: int = 1

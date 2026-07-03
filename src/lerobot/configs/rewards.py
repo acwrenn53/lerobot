@@ -20,7 +20,7 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, ClassVar, TypeVar
 
 import draccus
 from huggingface_hub import hf_hub_download
@@ -48,6 +48,9 @@ class RewardModelConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
     output_features: A dictionary defining the PolicyFeature of the output data for the reward. The key represents
         the output data name, and the value is PolicyFeature, which consists of FeatureType and shape attributes.
     """
+
+    # Reward processor construction always uses metadata from the active dataset.
+    processor_uses_dataset_metadata: ClassVar[bool] = True
 
     # Reuses PolicyFeature
     input_features: dict[str, PolicyFeature] = field(default_factory=dict)

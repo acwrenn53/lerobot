@@ -23,13 +23,22 @@ parameters under BF16 autocast, transformers-style weight-decay grouping, the
 frozen LM-head weight tie, and episode-tail exclusion for incomplete chunks.
 """
 
+from dataclasses import fields
+
 import pytest
 import torch
 
+from lerobot.configs import PreTrainedConfig
 from lerobot.optim.schedulers import DiffuserSchedulerConfig
 from lerobot.policies.groot.configuration_groot import GrootConfig
 from lerobot.policies.groot.groot_n1_7 import _tie_unused_qwen_lm_head
 from lerobot.policies.groot.modeling_groot import GrootPolicy
+
+
+def test_groot_processor_requests_dataset_metadata():
+    assert PreTrainedConfig.processor_uses_dataset_metadata is False
+    assert GrootConfig.processor_uses_dataset_metadata is True
+    assert "processor_uses_dataset_metadata" not in {field.name for field in fields(GrootConfig)}
 
 
 def test_groot_n1_7_optimizer_matches_isaac_training_contract():
