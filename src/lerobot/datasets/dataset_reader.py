@@ -335,10 +335,25 @@ class DatasetReader:
             item = {**video_frames, **item}
 
         if self._image_transforms is not None:
-            for cam in self._meta.camera_keys:
-                if cam in self._meta.depth_keys:
-                    continue
-                item[cam] = self._image_transforms(item[cam])
+            rgb_camera_keys = [cam for cam in self._meta.camera_keys if cam not in self._meta.depth_keys]
+            if rgb_camera_keys and getattr(self._image_transforms, "replay_across_inputs", False):
+                transformed = self._image_transforms(*(item[cam] for cam in rgb_camera_keys))
+                if len(rgb_camera_keys) == 1:
+                    transformed = (transformed,)
+                elif not isinstance(transformed, (tuple, list)):
+                    raise TypeError(
+                        "A replay_across_inputs image transform must return one output per camera"
+                    )
+                if len(transformed) != len(rgb_camera_keys):
+                    raise ValueError(
+                        "A replay_across_inputs image transform returned "
+                        f"{len(transformed)} outputs for {len(rgb_camera_keys)} cameras"
+                    )
+                for cam, image in zip(rgb_camera_keys, transformed, strict=True):
+                    item[cam] = image
+            else:
+                for cam in rgb_camera_keys:
+                    item[cam] = self._image_transforms(item[cam])
 
         # Convert depth features to the output unit.
         for key, stored_unit in self._image_depth_units.items():

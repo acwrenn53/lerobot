@@ -150,6 +150,35 @@ def test_image_transforms_are_applied(tmp_path, lerobot_dataset_factory):
 # ── File paths ───────────────────────────────────────────────────────
 
 
+def test_image_transforms_can_replay_one_call_across_camera_keys(tmp_path, lerobot_dataset_factory):
+    """Transforms opting into replay receive every RGB camera from one dataset item together."""
+
+    class ReplayTransform:
+        replay_across_inputs = True
+
+        def __init__(self):
+            self.calls: list[int] = []
+
+        def __call__(self, *images):
+            self.calls.append(len(images))
+            return images[0] if len(images) == 1 else images
+
+    transform = ReplayTransform()
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "ds",
+        total_episodes=1,
+        total_frames=5,
+        use_videos=False,
+        image_transforms=transform,
+    )
+
+    dataset[0]
+
+    num_rgb_cameras = len(set(dataset.meta.camera_keys) - set(dataset.meta.depth_keys))
+    assert num_rgb_cameras > 1
+    assert transform.calls == [num_rgb_cameras]
+
+
 def test_get_episodes_file_paths_returns_data_paths(tmp_path, lerobot_dataset_factory):
     """get_episodes_file_paths() returns paths including data/ paths."""
     dataset = lerobot_dataset_factory(
