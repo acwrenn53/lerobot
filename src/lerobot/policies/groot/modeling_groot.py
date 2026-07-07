@@ -133,6 +133,9 @@ class GrootPolicy(PreTrainedPolicy):
         config.validate_features()
         self.config = config
 
+        # During training, let Transformers own model placement. When loading a
+        # full LeRobot checkpoint, host memory may be constrained, so allocate
+        # the model directly on its target device (VRAM for CUDA) before streaming.
         if _load_base_weights:
             self._groot_model = self._create_groot_model()
         else:
