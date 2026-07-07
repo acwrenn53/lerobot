@@ -884,70 +884,6 @@ class GR00TN17(PreTrainedModel):
     def dtype(self) -> torch.dtype:
         return next(iter(self.parameters())).dtype
 
-    @staticmethod
-    def _set_trainable_parameters(
-        model: GR00TN17,
-        *,
-        tune_visual: bool,
-        tune_llm: bool,
-        tune_projector: bool,
-        tune_diffusion_model: bool,
-        tune_vlln: bool,
-    ) -> None:
-        model.backbone.set_trainable_parameters(
-            tune_visual=tune_visual,
-            tune_llm=tune_llm,
-            tune_top_llm_layers=model.config.tune_top_llm_layers,
-        )
-        model.action_head.set_trainable_parameters(
-            tune_projector=tune_projector,
-            tune_diffusion_model=tune_diffusion_model,
-            tune_vlln=tune_vlln,
-        )
-
-    @classmethod
-    def from_config(cls, pretrained_model_name_or_path: str, **kwargs):
-        """Construct the checkpoint architecture without loading its weights.
-
-        Fine-tuned LeRobot checkpoints contain the complete GR00T state dict, so
-        loading the base checkpoint first only creates a redundant full model.
-        This constructor reads the small model configs while leaving parameter
-        placement to the caller (including ``torch.device("meta")`` contexts).
-        """
-        tune_visual = kwargs.pop("tune_visual", True)
-        tune_llm = kwargs.pop("tune_llm", False)
-        tune_projector = kwargs.pop("tune_projector", True)
-        tune_diffusion_model = kwargs.pop("tune_diffusion_model", True)
-        tune_vlln = kwargs.pop("tune_vlln", True)
-        transformers_loading_kwargs = kwargs.pop("transformers_loading_kwargs", None) or {
-            "trust_remote_code": True
-        }
-        kwargs.pop("load_backbone_weights", None)
-        for key in ("cache_dir", "local_files_only", "token"):
-            if key in kwargs:
-                transformers_loading_kwargs.setdefault(key, kwargs[key])
-
-        config = cls.config_class.from_pretrained(pretrained_model_name_or_path, **kwargs)
-        config.tune_visual = tune_visual
-        config.tune_llm = tune_llm
-        config.tune_projector = tune_projector
-        config.tune_diffusion_model = tune_diffusion_model
-        config.tune_vlln = tune_vlln
-        model = cls(
-            config,
-            transformers_loading_kwargs=transformers_loading_kwargs,
-            load_backbone_weights=False,
-        )
-        cls._set_trainable_parameters(
-            model,
-            tune_visual=tune_visual,
-            tune_llm=tune_llm,
-            tune_projector=tune_projector,
-            tune_diffusion_model=tune_diffusion_model,
-            tune_vlln=tune_vlln,
-        )
-        return model
-
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs):
         tune_visual = kwargs.pop("tune_visual", True)
@@ -981,10 +917,12 @@ class GR00TN17(PreTrainedModel):
             load_backbone_weights=load_backbone_weights,
             **kwargs,
         )
-        cls._set_trainable_parameters(
-            pretrained_model,
+        pretrained_model.backbone.set_trainable_parameters(
             tune_visual=tune_visual,
             tune_llm=tune_llm,
+            tune_top_llm_layers=pretrained_model.config.tune_top_llm_layers,
+        )
+        pretrained_model.action_head.set_trainable_parameters(
             tune_projector=tune_projector,
             tune_diffusion_model=tune_diffusion_model,
             tune_vlln=tune_vlln,

@@ -14,15 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from safetensors.torch import save_model
 
 pytest.importorskip("transformers", reason="groot requires the `groot` extra (transformers)")
 
-from lerobot.policies.groot.modeling_groot import GrootPolicy
+from lerobot.policies.groot.modeling_groot import _stream_safetensors_into_model
 
 
 class _TiedTinyModel(torch.nn.Module):
@@ -33,37 +31,16 @@ class _TiedTinyModel(torch.nn.Module):
         self.lm_head.weight = self.embedding.weight
 
 
-def test_groot_assign_loader_materializes_meta_tensors_and_restores_aliases(tmp_path):
+def test_groot_streaming_loader_preserves_tied_parameters_and_target_dtype(tmp_path):
     source = _TiedTinyModel()
     with torch.no_grad():
         source.embedding.weight.copy_(torch.arange(12, dtype=torch.float32).view(4, 3))
     model_file = tmp_path / "model.safetensors"
     save_model(source, model_file)
+    target = _TiedTinyModel(dtype=torch.bfloat16)
 
-    with torch.device("meta"):
-        target = _TiedTinyModel(dtype=torch.bfloat16)
+    _stream_safetensors_into_model(target, model_file, "cpu", strict=True)
 
-    loaded = GrootPolicy._load_as_safetensor(target, str(model_file), "cpu", strict=True)
-
-    assert loaded is target
-    assert not any(parameter.is_meta for parameter in target.parameters())
     assert target.embedding.weight is target.lm_head.weight
     assert target.embedding.weight.dtype is torch.bfloat16
-    torch.testing.assert_close(
-        target.embedding.weight,
-        source.embedding.weight.to(torch.bfloat16),
-    )
-
-
-def test_groot_finetuned_checkpoint_policy_is_constructed_on_meta_without_base_weights():
-    class _TinyGrootPolicy(GrootPolicy):
-        def __init__(self, config, *, _load_pretrained_weights=True, **kwargs) -> None:
-            torch.nn.Module.__init__(self)
-            self.config = config
-            self.loaded_base_weights = _load_pretrained_weights
-            self.weight = torch.nn.Parameter(torch.empty(2))
-
-    policy = _TinyGrootPolicy._create_finetuned_checkpoint_policy(SimpleNamespace())
-
-    assert policy.weight.is_meta
-    assert not policy.loaded_base_weights
+    torch.testing.assert_close(target.embedding.weight, source.embedding.weight.to(torch.bfloat16))
