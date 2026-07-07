@@ -28,6 +28,8 @@ import inspect
 import logging
 import os
 from collections import defaultdict, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
@@ -115,6 +117,36 @@ def _release_cuda_host_cache(device: torch.device) -> None:
         empty_host_cache()
 
 
+@contextmanager
+def _init_empty_parameters() -> Iterator[None]:
+    """Place newly registered parameters on meta while leaving buffers materialized."""
+    register_parameter = torch.nn.Module.register_parameter
+
+    def register_parameter_on_meta(
+        module: torch.nn.Module,
+        name: str,
+        parameter: torch.nn.Parameter | None,
+    ) -> None:
+        register_parameter(module, name, parameter)
+        if parameter is None:
+            return
+
+        registered = module._parameters[name]
+        assert registered is not None
+        replacement = type(registered)(
+            registered.to(device="meta"),
+            requires_grad=registered.requires_grad,
+        )
+        replacement.__dict__.update(registered.__dict__)
+        module._parameters[name] = replacement
+
+    try:
+        torch.nn.Module.register_parameter = register_parameter_on_meta
+        yield
+    finally:
+        torch.nn.Module.register_parameter = register_parameter
+
+
 class GrootPolicy(PreTrainedPolicy):
     """Wrapper around external Groot model for LeRobot integration."""
 
@@ -175,16 +207,13 @@ class GrootPolicy(PreTrainedPolicy):
         # transiently materialize another 12+ GB FP32 model on the host.
         # Keep derived, non-persistent buffers (for example rotary frequencies)
         # materialized so they remain valid after the checkpoint assignment.
-        require_package("accelerate", extra="groot")
-        from accelerate import init_empty_weights
-
-        with init_empty_weights(include_buffers=False):
+        with _init_empty_parameters():
             policy = cls(config, _load_pretrained_weights=False, **kwargs)
         backbone = getattr(getattr(policy, "_groot_model", None), "backbone", None)
         qwen_model = getattr(backbone, "model", None)
         if qwen_model is not None:
-            # Accelerate replaces registered parameters while constructing on
-            # meta, so restore this deliberate tie after leaving its context.
+            # Empty construction replaces registered parameters, so restore
+            # this deliberate tie after leaving its context.
             _tie_unused_qwen_lm_head(qwen_model)
         return policy
 
