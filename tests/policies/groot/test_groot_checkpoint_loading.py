@@ -55,7 +55,7 @@ def test_groot_assign_loader_materializes_meta_tensors_and_restores_aliases(tmp_
     )
 
 
-def test_groot_pretrained_instance_is_constructed_on_meta_without_base_weights():
+def test_groot_finetuned_checkpoint_policy_is_constructed_on_meta_without_base_weights():
     class _TinyGrootPolicy(GrootPolicy):
         def __init__(self, config, *, _load_pretrained_weights=True, **kwargs) -> None:
             torch.nn.Module.__init__(self)
@@ -63,7 +63,7 @@ def test_groot_pretrained_instance_is_constructed_on_meta_without_base_weights()
             self.loaded_base_weights = _load_pretrained_weights
             self.weight = torch.nn.Parameter(torch.empty(2))
 
-    policy = _TinyGrootPolicy._create_pretrained_instance(SimpleNamespace())
+    policy = _TinyGrootPolicy._create_finetuned_checkpoint_policy(SimpleNamespace())
 
     assert policy.weight.is_meta
     assert not policy.loaded_base_weights

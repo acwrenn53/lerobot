@@ -38,7 +38,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from safetensors.torch import load_file as load_file_as_safetensor
 from torch import Tensor
 
-from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGES
 from lerobot.utils.import_utils import _transformers_available, require_package
 
@@ -169,7 +169,7 @@ class GrootPolicy(PreTrainedPolicy):
         return model
 
     @classmethod
-    def _create_pretrained_instance(cls, config: GrootConfig, **kwargs) -> T:
+    def _create_finetuned_checkpoint_policy(cls, config: GrootConfig, **kwargs) -> T:
         # A LeRobot fine-tuned checkpoint contains the complete GR00T state dict.
         # Build only its structure on meta; loading the base weights first would
         # transiently materialize another 12+ GB FP32 model on the host.
@@ -186,6 +186,69 @@ class GrootPolicy(PreTrainedPolicy):
             # Accelerate replaces registered parameters while constructing on
             # meta, so restore this deliberate tie after leaving its context.
             _tie_unused_qwen_lm_head(qwen_model)
+        return policy
+
+    @classmethod
+    def _load_finetuned_checkpoint(
+        cls,
+        pretrained_name_or_path: str | Path,
+        *,
+        config: GrootConfig | None,
+        force_download: bool,
+        resume_download: bool | None,
+        proxies: dict | None,
+        token: str | bool | None,
+        cache_dir: str | Path | None,
+        local_files_only: bool,
+        revision: str | None,
+        strict: bool,
+        **kwargs,
+    ) -> T:
+        """Load a complete LeRobot GR00T checkpoint without base-model materialization."""
+        if config is None:
+            loaded_config = PreTrainedConfig.from_pretrained(
+                pretrained_name_or_path=pretrained_name_or_path,
+                force_download=force_download,
+                resume_download=resume_download,
+                proxies=proxies,
+                token=token,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                revision=revision,
+                **kwargs,
+            )
+            if not isinstance(loaded_config, GrootConfig):
+                raise TypeError(
+                    f"Expected a GrootConfig in {pretrained_name_or_path}, got {type(loaded_config).__name__}"
+                )
+            config = loaded_config
+
+        policy = cls._create_finetuned_checkpoint_policy(config, **kwargs)
+        model_id = str(pretrained_name_or_path)
+        if os.path.isdir(model_id):
+            print("Loading weights from local directory")
+            model_file = os.path.join(model_id, SAFETENSORS_SINGLE_FILE)
+        else:
+            try:
+                model_file = hf_hub_download(
+                    repo_id=model_id,
+                    filename=SAFETENSORS_SINGLE_FILE,
+                    revision=revision,
+                    cache_dir=cache_dir,
+                    force_download=force_download,
+                    proxies=proxies,
+                    resume_download=resume_download,
+                    token=token,
+                    local_files_only=local_files_only,
+                )
+            except HfHubHTTPError as error:
+                raise FileNotFoundError(
+                    f"{SAFETENSORS_SINGLE_FILE} not found on the HuggingFace Hub in {model_id}"
+                ) from error
+
+        policy = cls._load_as_safetensor(policy, model_file, config.device, strict)
+        policy.to(config.device)
+        policy.eval()
         return policy
 
     @classmethod
@@ -347,10 +410,11 @@ class GrootPolicy(PreTrainedPolicy):
             is_finetuned_checkpoint = False
 
         if is_finetuned_checkpoint:
-            # This is a fine-tuned LeRobot checkpoint - use parent class loading
+            # Fine-tuned checkpoints contain the complete model state, so avoid
+            # loading the base model before assigning the checkpoint tensors.
             logger.info("Detected fine-tuned LeRobot checkpoint, loading with state dict...")
-            return super().from_pretrained(
-                pretrained_name_or_path=pretrained_name_or_path,
+            return cls._load_finetuned_checkpoint(
+                pretrained_name_or_path,
                 config=config,
                 force_download=force_download,
                 resume_download=resume_download,
