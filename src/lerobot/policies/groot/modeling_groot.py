@@ -23,6 +23,7 @@ orchestration are handled by LeRobot's standard training stack.
 """
 
 import builtins
+import inspect
 import logging
 import os
 from collections import deque
@@ -33,6 +34,7 @@ import torch
 from huggingface_hub import hf_hub_download
 from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
 from huggingface_hub.errors import HfHubHTTPError
+from safetensors import safe_open
 from torch import Tensor
 
 from lerobot.configs import FeatureType, PolicyFeature
@@ -40,7 +42,7 @@ from lerobot.utils.constants import ACTION, OBS_IMAGES
 from lerobot.utils.import_utils import _transformers_available, require_package
 
 from ..pretrained import PreTrainedPolicy
-from ..utils import get_device_from_parameters
+from ..utils import get_device_from_parameters, log_model_loading_keys
 from .configuration_groot import (
     GROOT_N1_5,
     GROOT_N1_5_REMOVAL_GUIDANCE,
@@ -60,6 +62,62 @@ else:
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound="GrootPolicy")
+_SAFETENSORS_SUPPORTS_PREAD = "backend" in inspect.signature(safe_open).parameters
+
+
+def _stream_safetensors_into_model(
+    model: torch.nn.Module,
+    model_file: str | Path,
+    device: str,
+    *,
+    strict: bool,
+) -> None:
+    """Load a checkpoint without materializing a second full model.
+
+    The model already owns its final parameter storage on the target device.
+    Reading and copying one tensor at a time bounds temporary GPU memory to the
+    largest checkpoint tensor instead of the entire state dict.
+    """
+    target_state = model.state_dict()
+    # mmap + touching every checkpoint tensor can leave the full 12 GB file
+    # resident in the process. The pread backend uses bounded staging buffers.
+    open_kwargs = {"backend": "pread"} if _SAFETENSORS_SUPPORTS_PREAD else {}
+    with safe_open(model_file, framework="pt", device=device, **open_kwargs) as checkpoint:
+        ordered_checkpoint_keys = checkpoint.keys()
+        checkpoint_keys = set(ordered_checkpoint_keys)
+        target_keys = set(target_state)
+        # save_model records omitted names for tied parameters in safetensors
+        # metadata. They are not genuinely missing: copying the stored alias
+        # updates the shared parameter already registered by the model.
+        aliases = {
+            name
+            for name, source in (checkpoint.metadata() or {}).items()
+            if name in target_keys and source in checkpoint_keys
+        }
+        missing_keys = sorted(target_keys - checkpoint_keys - aliases)
+        unexpected_keys = sorted(checkpoint_keys - target_keys)
+        log_model_loading_keys(missing_keys, unexpected_keys)
+        if strict and (missing_keys or unexpected_keys):
+            raise RuntimeError(
+                f"Checkpoint keys do not match {model.__class__.__name__}: "
+                f"missing={missing_keys}, unexpected={unexpected_keys}"
+            )
+
+        with torch.no_grad():
+            for name in ordered_checkpoint_keys:
+                if name in target_state:
+                    target_state[name].copy_(checkpoint.get_tensor(name))
+
+    del target_state
+    target_device = torch.device(device)
+    if target_device.type == "cuda" and torch.cuda.is_initialized():
+        # CUDA copies use pinned host staging buffers. Synchronize before asking
+        # PyTorch to release its completed staging allocations; otherwise about
+        # 4 GB remains resident for the lifetime of the rollout process.
+        torch.cuda.synchronize(target_device)
+        empty_host_cache = getattr(torch._C, "_host_emptyCache", None)
+        if empty_host_cache is not None:
+            empty_host_cache()
 
 
 class GrootPolicy(PreTrainedPolicy):
@@ -68,22 +126,32 @@ class GrootPolicy(PreTrainedPolicy):
     name = "groot"
     config_class = GrootConfig
 
-    def __init__(self, config: GrootConfig, **kwargs):
+    def __init__(self, config: GrootConfig, *, _load_base_weights: bool = True, **kwargs):
         """Initialize Groot policy wrapper."""
         require_package("transformers", extra="groot")
         super().__init__(config)
         config.validate_features()
         self.config = config
 
-        # Initialize GR00T model using ported components
-        self._groot_model = self._create_groot_model()
+        # During training, let Transformers own model placement. When loading a
+        # full LeRobot checkpoint, host memory may be constrained, so allocate
+        # the model directly on its target device (VRAM for CUDA) before streaming.
+        if _load_base_weights:
+            self._groot_model = self._create_groot_model()
+        else:
+            # A fine-tuned LeRobot checkpoint contains the complete model. Build
+            # its architecture directly on the final device, then stream those
+            # weights over the initialized storage. This avoids a full CPU base
+            # model and avoids a second full checkpoint allocation on the GPU.
+            with torch.device(config.device):
+                self._groot_model = self._create_groot_model(load_base_weights=False)
         self._action_queue_steps = self._resolve_action_queue_steps()
         self._warned_native_relative_rtc_prefix_disabled = False
 
         self.reset()
 
-    def _create_groot_model(self):
-        """Create and initialize the GR00T N1.7 model using the ported components."""
+    def _create_groot_model(self, *, load_base_weights: bool = True) -> GR00TN17:
+        """Create GR00T N1.7, optionally loading the NVIDIA base checkpoint."""
         model_kwargs = {
             "pretrained_model_name_or_path": self.config.base_model_path,
             "tune_llm": self.config.tune_llm,
@@ -101,17 +169,51 @@ class GrootPolicy(PreTrainedPolicy):
         if self.config.rtc_ramp_rate is not None:
             model_kwargs["rtc_ramp_rate"] = self.config.rtc_ramp_rate
 
-        model = GR00TN17.from_pretrained(
-            **model_kwargs,
-            tune_vlln=self.config.tune_vlln,
-            transformers_loading_kwargs={"trust_remote_code": True},
-        )
+        if load_base_weights:
+            model = GR00TN17.from_pretrained(
+                **model_kwargs,
+                tune_vlln=self.config.tune_vlln,
+                transformers_loading_kwargs={"trust_remote_code": True},
+            )
+        else:
+            model = self._create_groot_model_from_config(model_kwargs)
         backbone = getattr(model, "backbone", None)
         qwen_model = getattr(backbone, "model", None)
         if qwen_model is not None:
             _tie_unused_qwen_lm_head(qwen_model)
         if self.config.model_params_fp32:
             self._cast_model_parameters_to_fp32(model)
+        return model
+
+    def _create_groot_model_from_config(self, model_kwargs: dict[str, object]) -> GR00TN17:
+        """Create the GR00T architecture without reading its base checkpoint."""
+        model_config = GR00TN17.config_class.from_pretrained(
+            **model_kwargs,
+            tune_vlln=self.config.tune_vlln,
+        )
+        model = GR00TN17(
+            model_config,
+            transformers_loading_kwargs={"trust_remote_code": True},
+            load_backbone_weights=False,
+        )
+        # GR00TN17.from_pretrained normally applies these trainability settings
+        # after loading. Reproduce that setup when constructing from config.
+        model.backbone.set_trainable_parameters(
+            tune_visual=self.config.tune_visual,
+            tune_llm=self.config.tune_llm,
+            tune_top_llm_layers=self.config.tune_top_llm_layers,
+        )
+        model.action_head.set_trainable_parameters(
+            tune_projector=self.config.tune_projector,
+            tune_diffusion_model=self.config.tune_diffusion_model,
+            tune_vlln=self.config.tune_vlln,
+        )
+        return model
+
+    @classmethod
+    def _load_as_safetensor(cls, model: T, model_file: str, map_location: str, strict: bool) -> T:
+        """Use the shared checkpoint flow with GR00T's bounded-memory tensor copy."""
+        _stream_safetensors_into_model(model, model_file, map_location, strict=strict)
         return model
 
     @staticmethod
@@ -221,7 +323,8 @@ class GrootPolicy(PreTrainedPolicy):
             is_finetuned_checkpoint = False
 
         if is_finetuned_checkpoint:
-            # This is a fine-tuned LeRobot checkpoint - use parent class loading
+            # Let the shared loader resolve config and Hub files, but skip the
+            # redundant base checkpoint when it constructs this policy.
             logger.info("Detected fine-tuned LeRobot checkpoint, loading with state dict...")
             return super().from_pretrained(
                 pretrained_name_or_path=pretrained_name_or_path,
@@ -234,6 +337,7 @@ class GrootPolicy(PreTrainedPolicy):
                 local_files_only=local_files_only,
                 revision=revision,
                 strict=strict,
+                _load_base_weights=False,
                 **kwargs,
             )
 
