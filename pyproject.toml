@@ -218,6 +218,7 @@ smolvla = ["lerobot[transformers-dep]", "num2words>=0.5.14,<0.6.0", "lerobot[acc
 multi_task_dit = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]"]
 groot = [
     "lerobot[transformers-dep]",
+    "lerobot[accelerate-dep]",
     "lerobot[peft-dep]",
     "lerobot[diffusers-dep]",
     "lerobot[dataset]", # NOTE: processor_groot builds a LeRobotDataset for relative-action training stats

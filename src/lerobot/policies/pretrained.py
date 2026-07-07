@@ -159,6 +159,15 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         save_torch_state_dict(state_dict, str(save_directory), max_shard_size=max(total_bytes, 1))
 
     @classmethod
+    def _create_pretrained_instance(cls, config: PreTrainedConfig, **kwargs) -> T:
+        """Construct the module that will receive checkpoint weights.
+
+        Policies with full checkpoints may override this hook to construct on the
+        ``meta`` device and avoid materializing an additional initialized model.
+        """
+        return cls(config, **kwargs)
+
+    @classmethod
     def from_pretrained(
         cls: builtins.type[T],
         pretrained_name_or_path: str | Path,
@@ -191,7 +200,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
                 **kwargs,
             )
         model_id = str(pretrained_name_or_path)
-        instance = cls(config, **kwargs)
+        instance = cls._create_pretrained_instance(config, **kwargs)
         if os.path.isdir(model_id):
             print("Loading weights from local directory")
             model_file = os.path.join(model_id, SAFETENSORS_SINGLE_FILE)

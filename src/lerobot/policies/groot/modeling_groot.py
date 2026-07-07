@@ -23,9 +23,11 @@ orchestration are handled by LeRobot's standard training stack.
 """
 
 import builtins
+import gc
+import inspect
 import logging
 import os
-from collections import deque
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
@@ -33,6 +35,7 @@ import torch
 from huggingface_hub import hf_hub_download
 from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
 from huggingface_hub.errors import HfHubHTTPError
+from safetensors.torch import load_file as load_file_as_safetensor
 from torch import Tensor
 
 from lerobot.configs import FeatureType, PolicyFeature
@@ -40,7 +43,7 @@ from lerobot.utils.constants import ACTION, OBS_IMAGES
 from lerobot.utils.import_utils import _transformers_available, require_package
 
 from ..pretrained import PreTrainedPolicy
-from ..utils import get_device_from_parameters
+from ..utils import get_device_from_parameters, log_model_loading_keys
 from .configuration_groot import (
     GROOT_N1_5,
     GROOT_N1_5_REMOVAL_GUIDANCE,
@@ -60,6 +63,56 @@ else:
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound="GrootPolicy")
+_SAFETENSORS_LOAD_FILE_SUPPORTS_BACKEND = "backend" in inspect.signature(load_file_as_safetensor).parameters
+
+
+def _shared_tensor_alias_groups(model: torch.nn.Module) -> list[tuple[str, list[str]]]:
+    """Record exact parameter/buffer aliases before an assign-based state load."""
+    groups: list[tuple[str, list[str]]] = []
+    for kind, named_tensors in (
+        ("parameter", model.named_parameters(remove_duplicate=False)),
+        ("buffer", model.named_buffers(remove_duplicate=False)),
+    ):
+        names_by_identity: dict[int, list[str]] = defaultdict(list)
+        for name, tensor in named_tensors:
+            names_by_identity[id(tensor)].append(name)
+        groups.extend((kind, names) for names in names_by_identity.values() if len(names) > 1)
+    return groups
+
+
+def _restore_shared_tensor_aliases(
+    model: torch.nn.Module,
+    alias_groups: list[tuple[str, list[str]]],
+    loaded_names: set[str],
+) -> set[str]:
+    """Restore aliases broken by ``load_state_dict(assign=True)``.
+
+    Safetensors stores only one name for shared tensors. The loaded name must be
+    the source of truth: assigning an omitted meta alias back onto it would
+    otherwise discard the checkpoint tensor.
+    """
+    covered_names: set[str] = set()
+    for kind, names in alias_groups:
+        loaded = [name for name in names if name in loaded_names]
+        if not loaded:
+            continue
+        source = model.get_parameter(loaded[0]) if kind == "parameter" else model.get_buffer(loaded[0])
+        for name in names:
+            module_name, _, attribute_name = name.rpartition(".")
+            parent = model.get_submodule(module_name) if module_name else model
+            setattr(parent, attribute_name, source)
+        covered_names.update(names)
+    return covered_names
+
+
+def _release_cuda_host_cache(device: torch.device) -> None:
+    """Release completed pinned staging buffers retained by direct CUDA loads."""
+    if device.type != "cuda" or not torch.cuda.is_initialized():
+        return
+    torch.cuda.synchronize(device)
+    empty_host_cache = getattr(torch._C, "_host_emptyCache", None)
+    if empty_host_cache is not None:
+        empty_host_cache()
 
 
 class GrootPolicy(PreTrainedPolicy):
@@ -68,7 +121,7 @@ class GrootPolicy(PreTrainedPolicy):
     name = "groot"
     config_class = GrootConfig
 
-    def __init__(self, config: GrootConfig, **kwargs):
+    def __init__(self, config: GrootConfig, *, _load_pretrained_weights: bool = True, **kwargs):
         """Initialize Groot policy wrapper."""
         require_package("transformers", extra="groot")
         super().__init__(config)
@@ -76,13 +129,13 @@ class GrootPolicy(PreTrainedPolicy):
         self.config = config
 
         # Initialize GR00T model using ported components
-        self._groot_model = self._create_groot_model()
+        self._groot_model = self._create_groot_model(load_pretrained_weights=_load_pretrained_weights)
         self._action_queue_steps = self._resolve_action_queue_steps()
         self._warned_native_relative_rtc_prefix_disabled = False
 
         self.reset()
 
-    def _create_groot_model(self):
+    def _create_groot_model(self, *, load_pretrained_weights: bool = True):
         """Create and initialize the GR00T N1.7 model using the ported components."""
         model_kwargs = {
             "pretrained_model_name_or_path": self.config.base_model_path,
@@ -101,7 +154,8 @@ class GrootPolicy(PreTrainedPolicy):
         if self.config.rtc_ramp_rate is not None:
             model_kwargs["rtc_ramp_rate"] = self.config.rtc_ramp_rate
 
-        model = GR00TN17.from_pretrained(
+        model_factory = GR00TN17.from_pretrained if load_pretrained_weights else GR00TN17.from_config
+        model = model_factory(
             **model_kwargs,
             tune_vlln=self.config.tune_vlln,
             transformers_loading_kwargs={"trust_remote_code": True},
@@ -113,6 +167,78 @@ class GrootPolicy(PreTrainedPolicy):
         if self.config.model_params_fp32:
             self._cast_model_parameters_to_fp32(model)
         return model
+
+    @classmethod
+    def _create_pretrained_instance(cls, config: GrootConfig, **kwargs) -> T:
+        # A LeRobot fine-tuned checkpoint contains the complete GR00T state dict.
+        # Build only its structure on meta; loading the base weights first would
+        # transiently materialize another 12+ GB FP32 model on the host.
+        # Keep derived, non-persistent buffers (for example rotary frequencies)
+        # materialized so they remain valid after the checkpoint assignment.
+        require_package("accelerate", extra="groot")
+        from accelerate import init_empty_weights
+
+        with init_empty_weights(include_buffers=False):
+            policy = cls(config, _load_pretrained_weights=False, **kwargs)
+        backbone = getattr(getattr(policy, "_groot_model", None), "backbone", None)
+        qwen_model = getattr(backbone, "model", None)
+        if qwen_model is not None:
+            # Accelerate replaces registered parameters while constructing on
+            # meta, so restore this deliberate tie after leaving its context.
+            _tie_unused_qwen_lm_head(qwen_model)
+        return policy
+
+    @classmethod
+    def _load_as_safetensor(cls, model: T, model_file: str, map_location: str, strict: bool) -> T:
+        target_device = torch.device(map_location)
+        alias_groups = _shared_tensor_alias_groups(model)
+        load_kwargs: dict[str, object] = {"device": str(target_device)}
+        if target_device.type == "cuda" and _SAFETENSORS_LOAD_FILE_SUPPORTS_BACKEND:
+            # pread prevents the entire checkpoint from becoming resident as a
+            # second file-backed copy while it is transferred to CUDA.
+            load_kwargs["backend"] = "pread"
+
+        state_dict: dict[str, Tensor] | None = None
+        try:
+            state_dict = load_file_as_safetensor(model_file, **load_kwargs)
+            target_state = model.state_dict()
+            for name, tensor in state_dict.items():
+                target = target_state.get(name)
+                if target is not None and tensor.dtype != target.dtype:
+                    state_dict[name] = tensor.to(dtype=target.dtype)
+
+            incompatible = model.load_state_dict(state_dict, strict=False, assign=True)
+            covered_aliases = _restore_shared_tensor_aliases(model, alias_groups, set(state_dict))
+            missing_keys = [name for name in incompatible.missing_keys if name not in covered_aliases]
+            unexpected_keys = list(incompatible.unexpected_keys)
+            log_model_loading_keys(missing_keys, unexpected_keys)
+
+            unmaterialized = [
+                name
+                for name, tensor in (
+                    *model.named_parameters(remove_duplicate=False),
+                    *model.named_buffers(remove_duplicate=False),
+                )
+                if tensor.is_meta
+            ]
+            if unmaterialized:
+                missing_keys = sorted(set(missing_keys).union(unmaterialized))
+
+            if missing_keys or (strict and unexpected_keys):
+                errors = []
+                if missing_keys:
+                    errors.append(f"Missing key(s): {', '.join(sorted(missing_keys))}")
+                if strict and unexpected_keys:
+                    errors.append(f"Unexpected key(s): {', '.join(sorted(unexpected_keys))}")
+                raise RuntimeError(
+                    f"Error(s) in loading state_dict for {model.__class__.__name__}:\n\t"
+                    + "\n\t".join(errors)
+                )
+            return model
+        finally:
+            state_dict = None
+            gc.collect()
+            _release_cuda_host_cache(target_device)
 
     @staticmethod
     def _cast_model_parameters_to_fp32(model: torch.nn.Module) -> None:
