@@ -14,7 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,8 +23,6 @@ from lerobot.optim import AdamWConfig, DiffuserSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .utils import read_json
-
-logger = logging.getLogger(__name__)
 
 GROOT_N1_7 = "n1.7"
 # Legacy GR00T N1.5 identifier. N1.5 is NOT a supported model_version (it is
@@ -114,6 +111,15 @@ def infer_groot_model_version(model_path: str | None) -> str | None:
     if config_version is not None:
         return config_version
     return None
+
+
+def reject_removed_groot_n1_5_model(model_path: str | None) -> None:
+    inferred_version = infer_groot_model_version(model_path)
+    if inferred_version == GROOT_N1_5:
+        raise ValueError(
+            f"GR00T model_version '{GROOT_N1_7}' does not match base_model_path "
+            f"'{model_path}', which looks like '{inferred_version}'. {GROOT_N1_5_REMOVAL_GUIDANCE}"
+        )
 
 
 def is_raw_groot_n1_7_checkpoint(model_path: str | Path | None) -> bool:
@@ -342,17 +348,13 @@ class GrootConfig(PreTrainedConfig):
     optimizer_eps: float = 1e-8
     optimizer_weight_decay: float = 1e-5
     warmup_ratio: float = 0.05
+    max_steps: int = 10000
     use_bf16: bool = True
     # The native N1.7 fine-tuning recipe keeps model parameters in FP32 and computes under BF16 autocast.
     model_params_fp32: bool = True
 
-    # TODO(Steven): Remove these deprecated fields in a future release.
-    # Deprecated Isaac-GR00T runner / GR00T N1.5 fields, plus the (never-wired) LoRA fields — all
-    # unused by the LeRobot N1.7 implementation except the `tokenizer_assets_repo` N1.5 tripwire and
-    # the `image_size` legacy remap in __post_init__. They are kept ONLY so a config.json saved by an
-    # earlier lerobot release (notably a GR00T N1.5 checkpoint) still parses under draccus — which
-    # rejects unknown fields — and is then rejected with a clear N1.5 removal message rather than an
-    # opaque draccus decoding error.
+    # These deprecated fields let older N1.5 config.json files decode far enough to produce
+    # migration guidance instead of an opaque draccus unknown-field error.
     image_size: tuple[int, int] = (256, 256)  # image sizing is handled by the backbone's image processor.
     tokenizer_assets_repo: str | None = None
     lora_rank: int = 0
@@ -365,7 +367,6 @@ class GrootConfig(PreTrainedConfig):
     dataset_paths: list[str] | None = None
     output_dir: str = "./tmp/gr00t"
     save_steps: int = 1000
-    max_steps: int = 10000
     batch_size: int = 32
     dataloader_num_workers: int = 8
     report_to: str = "wandb"
@@ -395,42 +396,7 @@ class GrootConfig(PreTrainedConfig):
                 GROOT_ACTION_DECODE_TRANSFORM_LIBERO if self.embodiment_tag == "libero_sim" else None
             )
 
-        # GR00T N1.5-era default values (e.g. --policy.chunk_size=50 from old commands or
-        # stale configs) are migrated to the values the N1.7 checkpoints expect, with a
-        # warning. The dataclass defaults are already the N1.7 values, so a plain
-        # GrootConfig() never triggers this.
-        legacy_default_remaps = (
-            ("max_state_dim", 64, 132),
-            ("max_action_dim", 32, 132),
-            ("chunk_size", 50, 40),
-            ("n_action_steps", 50, 40),
-            ("image_size", (224, 224), (256, 256)),
-        )
-        for field_name, legacy_value, n1_7_value in legacy_default_remaps:
-            current_value = getattr(self, field_name)
-            if isinstance(legacy_value, tuple):
-                current_value = tuple(current_value)
-            if current_value == legacy_value:
-                logger.warning(
-                    "GrootConfig.%s=%s matches a legacy GR00T N1.5-era default; remapping it to %s, "
-                    "the value expected by GR00T N1.7 checkpoints. Set a different value explicitly "
-                    "if this is not what you want.",
-                    field_name,
-                    legacy_value,
-                    n1_7_value,
-                )
-                setattr(self, field_name, n1_7_value)
-
-        inferred_version = infer_groot_model_version(self.base_model_path)
-        if inferred_version is not None and inferred_version != GROOT_N1_7:
-            message = (
-                f"GR00T model_version '{GROOT_N1_7}' does not match base_model_path "
-                f"'{self.base_model_path}', which looks like '{inferred_version}'."
-            )
-            if inferred_version == GROOT_N1_5:
-                message = f"{message} {GROOT_N1_5_REMOVAL_GUIDANCE}"
-            raise ValueError(message)
-
+        reject_removed_groot_n1_5_model(self.base_model_path)
         super().__post_init__()
 
         if self.n_action_steps > self.chunk_size:

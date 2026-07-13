@@ -52,6 +52,7 @@ from lerobot.policies.groot.processor_groot import (
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
     PolicyProcessorPipeline,
+    ProcessorStepRegistry,
     RelativeActionsProcessorStep,
 )
 from lerobot.types import TransitionKey
@@ -371,7 +372,7 @@ def test_groot_defaults_use_n1_7():
 def test_groot_normalize_model_version_rejects_n1_5_aliases(legacy_version):
     # model_version is no longer a GrootConfig field, but normalize_groot_model_version is still
     # live (e.g. via infer_groot_model_version) and must keep rejecting N1.5 with removal guidance.
-    with pytest.raises(ValueError, match="Unsupported GR00T model_version"):
+    with pytest.raises(ValueError, match="GR00T N1.5 support was removed"):
         normalize_groot_model_version(legacy_version)
 
 
@@ -398,11 +399,25 @@ def test_groot_n1_7_rejects_legacy_libero_gripper_action_decode_transform(legacy
 
 
 def test_groot_config_rejects_mismatched_n1_5_path_for_n1_7():
-    with pytest.raises(ValueError, match="does not match base_model_path"):
+    with pytest.raises(ValueError, match="GR00T N1.5 support was removed"):
         GrootConfig(
             base_model_path="nvidia/GR00T-N1.5-3B",
             device="cpu",
         )
+
+
+@pytest.mark.parametrize(
+    "registry_name",
+    [
+        "groot_pack_inputs_v3",
+        "groot_eagle_encode_v3",
+        "groot_eagle_collate_v3",
+        "groot_action_unpack_unnormalize_v1",
+    ],
+)
+def test_groot_n1_5_processor_steps_keep_removal_guidance(registry_name):
+    with pytest.raises(ValueError, match="GR00T N1.5 support was removed"):
+        ProcessorStepRegistry.get(registry_name)()
 
 
 def test_groot_n1_7_can_be_selected_from_policy_config_factory_without_external_gr00t():
@@ -520,26 +535,6 @@ def test_groot_n1_7_predict_action_chunk_truncates_to_checkpoint_valid_horizon(t
 
     assert actions.shape == (1, 16, 7)
     torch.testing.assert_close(actions[0, :, 0], torch.arange(16, dtype=torch.float32))
-
-
-def test_groot_from_pretrained_rejects_mismatched_caller_config(tmp_path):
-    model_path = tmp_path / "GR00T-N1.7-local"
-    model_path.mkdir()
-    input_features, output_features = _groot_features(state_dim=8, action_dim=7)
-
-    # An N1.7 config paired with a legacy N1.5 base path is a mismatch and must be
-    # rejected. The mismatch is detected during config validation (__post_init__),
-    # so construction itself raises before from_pretrained is reached.
-    with pytest.raises(ValueError, match="does not match base_model_path"):
-        config = GrootConfig(
-            base_model_path="nvidia/GR00T-N1.5-3B",
-            input_features=input_features,
-            output_features=output_features,
-            device="cpu",
-            use_bf16=False,
-            action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
-        )
-        GrootPolicy.from_pretrained(model_path, config=config)
 
 
 def test_groot_from_pretrained_keeps_matching_caller_config(tmp_path, monkeypatch):
@@ -1634,27 +1629,6 @@ def test_groot_n1_7_postprocessor_decodes_action_chunks_without_dropping_timeste
     assert output[TransitionKey.ACTION].shape == (1, 3, 7)
     torch.testing.assert_close(output[TransitionKey.ACTION][..., :6], expected_prefix)
     torch.testing.assert_close(output[TransitionKey.ACTION][..., -1], torch.tensor([[1.0, -0.0, -1.0]]))
-
-
-def test_groot_from_pretrained_rejects_caller_config_mismatch_from_local_config(tmp_path):
-    model_path = tmp_path / "local-checkpoint"
-    model_path.mkdir()
-    (model_path / "config.json").write_text('{"model_type": "Gr00tN1d7"}')
-    input_features, output_features = _groot_features(state_dim=8, action_dim=7)
-
-    # An N1.7 config paired with a legacy N1.5 base path is a mismatch and must be
-    # rejected. The mismatch is detected during config validation (__post_init__),
-    # so construction itself raises before from_pretrained is reached.
-    with pytest.raises(ValueError, match="does not match base_model_path"):
-        config = GrootConfig(
-            base_model_path="nvidia/GR00T-N1.5-3B",
-            input_features=input_features,
-            output_features=output_features,
-            device="cpu",
-            use_bf16=False,
-            action_decode_transform=GROOT_ACTION_DECODE_TRANSFORM_LIBERO,
-        )
-        GrootPolicy.from_pretrained(model_path, config=config)
 
 
 def test_groot_n1_7_processors_are_registered_lazily_without_external_gr00t():

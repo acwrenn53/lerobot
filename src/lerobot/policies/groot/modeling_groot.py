@@ -42,13 +42,10 @@ from lerobot.utils.import_utils import _transformers_available, require_package
 from ..pretrained import PreTrainedPolicy
 from ..utils import get_device_from_parameters
 from .configuration_groot import (
-    GROOT_N1_5,
-    GROOT_N1_5_REMOVAL_GUIDANCE,
-    GROOT_N1_7,
     GrootConfig,
-    infer_groot_model_version,
     infer_groot_n1_7_action_execution_horizon,
     infer_groot_n1_7_action_horizon,
+    reject_removed_groot_n1_5_model,
 )
 from .groot_n1_7 import GR00TN17, _tie_unused_qwen_lm_head
 
@@ -187,10 +184,8 @@ class GrootPolicy(PreTrainedPolicy):
         Returns:
             Initialized GrootPolicy instance with loaded model
         """
-        requested_version = infer_groot_model_version(str(pretrained_name_or_path)) or GROOT_N1_7
         logger.info(
-            "The Groot policy wraps NVIDIA's GR00T %s model. Loading pretrained model from: %s",
-            requested_version,
+            "The Groot policy wraps NVIDIA's GR00T N1.7 model. Loading pretrained model from: %s",
             pretrained_name_or_path,
         )
 
@@ -265,15 +260,7 @@ class GrootPolicy(PreTrainedPolicy):
             if hasattr(config, key):
                 setattr(config, key, value)
 
-        inferred_version = infer_groot_model_version(config.base_model_path)
-        if inferred_version is not None and inferred_version != GROOT_N1_7:
-            message = (
-                f"GR00T model_version '{GROOT_N1_7}' does not match base_model_path "
-                f"'{config.base_model_path}', which looks like '{inferred_version}'."
-            )
-            if inferred_version == GROOT_N1_5:
-                message = f"{message} {GROOT_N1_5_REMOVAL_GUIDANCE}"
-            raise ValueError(message)
+        reject_removed_groot_n1_5_model(config.base_model_path)
         # Create a fresh policy instance - this will automatically load the GR00T model
         # in __init__ via _create_groot_model()
         policy = cls(config)

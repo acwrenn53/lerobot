@@ -534,9 +534,6 @@ def _load_groot_processor_pipelines(
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
-    # Register the GR00T N1.5 rejection stubs before deserializing, so a saved N1.5 pipeline
-    # referencing their registry names fails with the canonical removal guidance.
-    _register_removed_n1_5_step_stubs()
     preprocessor = PolicyProcessorPipeline.from_pretrained(
         pretrained_model_name_or_path=pretrained_path,
         config_filename=preprocessor_config_filename,
@@ -2569,49 +2566,18 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
             self.stats = reconstructed
 
 
-# Registry names that only GR00T N1.5 processor pipelines serialize. Saved N1.5 checkpoints
-# reference these in their processor JSON, so deserializing one must fail with the canonical N1.5
-# removal guidance instead of an opaque registry KeyError (or, for
-# ``groot_action_unpack_unnormalize_v1``, silently loading the v2 step whose action-chunk
-# semantics changed).
-_REMOVED_N1_5_STEP_NAMES = (
-    "groot_pack_inputs_v3",
-    "groot_eagle_encode_v3",
-    "groot_eagle_collate_v3",
-    "groot_action_unpack_unnormalize_v1",
-)
+# Saved N1.5 pipelines use these registry names. Keep one rejecting class so they fail with
+# migration guidance rather than an opaque registry error or changed action-chunk semantics.
+@ProcessorStepRegistry.register(name="groot_pack_inputs_v3")
+@ProcessorStepRegistry.register(name="groot_eagle_encode_v3")
+@ProcessorStepRegistry.register(name="groot_eagle_collate_v3")
+@ProcessorStepRegistry.register(name="groot_action_unpack_unnormalize_v1")
+class _RemovedGrootN15ProcessorStep(ProcessorStep):
+    def __init__(self, **_kwargs: Any) -> None:
+        raise ValueError(f"GR00T N1.5 processor pipeline detected. {GROOT_N1_5_REMOVAL_GUIDANCE}")
 
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        raise NotImplementedError
 
-def _register_removed_n1_5_step_stub(registry_name: str) -> None:
-    """Register a single rejecting stub for a removed GR00T N1.5 processor step name.
-
-    Idempotent: ``ProcessorStepRegistry.register`` raises on a duplicate name, so already-registered
-    names are skipped. This lets the caller re-run on every processor load without a run-once guard.
-    """
-    if registry_name in ProcessorStepRegistry.list():
-        return
-
-    @ProcessorStepRegistry.register(name=registry_name)
-    class _RemovedGrootN15ProcessorStep(ProcessorStep):
-        def __init__(self, **_kwargs: Any) -> None:
-            raise ValueError(
-                f"Processor step '{registry_name}' belongs to a GR00T N1.5 processor pipeline. "
-                f"{GROOT_N1_5_REMOVAL_GUIDANCE}"
-            )
-
-        def __call__(self, transition: EnvTransition) -> EnvTransition:
-            raise NotImplementedError
-
-        def transform_features(self, features):
-            raise NotImplementedError
-
-
-def _register_removed_n1_5_step_stubs() -> None:
-    """Register the GR00T N1.5 removal stubs, lazily.
-
-    Deferred from import time so importing this module has no global side effects; invoked just
-    before a GR00T processor pipeline is deserialized (the only point at which a saved N1.5 pipeline
-    could reference these registry names). Idempotent via :func:`_register_removed_n1_5_step_stub`.
-    """
-    for registry_name in _REMOVED_N1_5_STEP_NAMES:
-        _register_removed_n1_5_step_stub(registry_name)
+    def transform_features(self, features):
+        raise NotImplementedError
